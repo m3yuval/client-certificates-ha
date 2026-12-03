@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7
+
+- Prepare PKCS#12 downloads in the authenticated page before saving, without a second HTTP download request from Android’s system download manager. Keep a direct browser fallback.
+
 ## 0.1.6
 
 - Add app store and app details artwork. No change to certificate behavior.

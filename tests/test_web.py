@@ -240,6 +240,23 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(len(set(copies)), 1)
         self.assertEqual(self.http("GET", path)[0], 404)
 
+    def test_secure_bundle_page_keeps_script_scoped_and_secrets_out_of_markup(self):
+        csrf = self.initialize()
+        result = self.issue(csrf)
+        path = self.download_path(result)
+        _, headers, page = result
+        self.assertIn("script-src 'sha256-" + web.P12_SCRIPT_HASH + "'", headers["Content-Security-Policy"])
+        self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn(b'Prepare secure download', page)
+        self.assertIn(b'Browser download fallback', page)
+        _, headers, payload = self.http("GET", path)
+        self.assertNotIn("script-src", headers["Content-Security-Policy"])
+        self.assertEqual(headers["Content-Type"], "application/x-pkcs12")
+        self.assertTrue(payload)
+        _, headers, _ = self.http("GET", "/")
+        self.assertNotIn("script-src", headers["Content-Security-Policy"])
+        self.assertNotIn("connect-src", headers["Content-Security-Policy"])
+
     def test_handoff_quota_applies_before_issuance_and_expires(self):
         csrf = self.initialize()
         with patch("client_certificates_ha.web.monotonic", return_value=1000):

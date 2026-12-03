@@ -97,6 +97,73 @@ CSP = (
     f"style-src 'sha256-{CSS_HASH}'; frame-ancestors 'self'; form-action 'self'"
 )
 
+P12_DOWNLOAD_SCRIPT = r"""(() => {
+  const direct = document.getElementById("direct-bundle");
+  const prepare = document.getElementById("prepare-bundle");
+  const save = document.getElementById("save-bundle");
+  const status = document.getElementById("bundle-status");
+  let objectUrl;
+  let expired = false;
+  const discard = () => {
+    expired = true;
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    save.removeAttribute("href");
+    save.hidden = true;
+    prepare.disabled = true;
+    status.textContent = "This download expired. Use Download again in the inventory.";
+  };
+  window.addEventListener("pagehide", discard, {once: true});
+  window.setTimeout(discard, 120000);
+  prepare.hidden = false;
+  prepare.addEventListener("click", async () => {
+    prepare.disabled = true;
+    status.textContent = "Preparing download…";
+    try {
+      const url = new URL(direct.getAttribute("href"), window.location.href);
+      if (url.origin !== window.location.origin || !/\/download\/[a-f0-9]{48}$/.test(url.pathname)) {
+        throw Error();
+      }
+      const response = await fetch(url, {
+        credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store",
+        signal: AbortSignal.timeout(12000),
+      });
+      const type = response.headers.get("Content-Type");
+      if (!response.ok || type !== "application/x-pkcs12" || !response.body) throw Error();
+      const reader = response.body.getReader();
+      const chunks = [];
+      let length = 0;
+      try {
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          length += value.byteLength;
+          if (length > 16384) throw Error();
+          chunks.push(value);
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+      if (expired) return;
+      if (!length) throw Error();
+      objectUrl = URL.createObjectURL(new Blob(chunks, {type}));
+      save.href = objectUrl;
+      save.hidden = false;
+      prepare.hidden = true;
+      status.textContent = "Ready. Tap Save to download the certificate.";
+      save.focus();
+    } catch (_) {
+      if (expired) return;
+      status.textContent = "Could not prepare the file. If it has expired, use Download again in the inventory.";
+      prepare.disabled = false;
+    }
+  });
+})();"""
+P12_SCRIPT_HASH = base64.b64encode(hashlib.sha256(P12_DOWNLOAD_SCRIPT.encode()).digest()).decode()
+P12_CSP = CSP + f"; script-src 'sha256-{P12_SCRIPT_HASH}'; connect-src 'self'"
+
 
 class FormError(ValueError):
     """An explicitly user-facing validation error, never containing input."""
@@ -280,7 +347,7 @@ class IngressHandler(BaseHTTPRequestHandler):
 
     def _respond(
         self, code: int, body: bytes, *, content_type: str = "text/plain; charset=utf-8",
-        filename: str | None = None, location: str | None = None,
+        filename: str | None = None, location: str | None = None, csp: str = CSP,
     ) -> None:
         self.close_connection = True
         self.send_response_only(code)
@@ -288,7 +355,7 @@ class IngressHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store, max-age=0")
         self.send_header("Pragma", "no-cache")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -575,12 +642,26 @@ I understand this deletes only the local record and does not revoke the certific
         except BaseException:
             queue.cancel(handle)
             raise
+        inline_bundle = media == "application/x-pkcs12"
+        if inline_bundle:
+            actions = f"""
+<p><button type="button" id="prepare-bundle" hidden>Prepare secure download</button></p>
+<p><a id="save-bundle" download="{escape(filename, quote=True)}" hidden>Save client certificate (.p12)</a></p>
+<p id="bundle-status" role="status"></p>
+<details><summary>Browser download fallback</summary>
+<p><a id="direct-bundle" href="download/{handle}">{escape(label)}</a></p>
+<p>Use the fallback in a regular browser signed into Home Assistant, not Companion when client certificates are required.</p>
+</details>"""
+        else:
+            actions = f'<p><a href="download/{handle}">{escape(label)}</a></p>'
         html = _page("Download ready", f"""
-<p><a href="download/{handle}">{escape(label)}</a></p>
+{actions}
 <p>The download is held in memory for up to two minutes. It requires the same signed-in Home Assistant administrator.
 Keep this page open until the file is saved.</p>
-<p><a href="./">Return to certificate inventory</a></p>""")
-        self._respond(200, html.encode(), content_type="text/html; charset=utf-8")
+<p><a href="./">Return to certificate inventory</a></p>""",
+                     script=P12_DOWNLOAD_SCRIPT if inline_bundle else "")
+        self._respond(200, html.encode(), content_type="text/html; charset=utf-8",
+                      csp=P12_CSP if inline_bundle else CSP)
 
 
 def _link_html(csrf: str, state: str, message: str = "") -> str:
@@ -735,13 +816,14 @@ you will need it to issue certificates or restore an encrypted CA backup.</p>
 {error}{contents}""")
 
 
-def _page(title: str, content: str) -> str:
+def _page(title: str, content: str, *, script: str = "") -> str:
     title = escape(title)
+    script_element = f"<script>{script}</script>" if script else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title><style>{CSS}</style></head>
 <body><main><h1>{title}</h1>
-{content}</main></body></html>"""
+{content}</main>{script_element}</body></html>"""
 
 
 def _notification_option(options_path: Path) -> bool:
