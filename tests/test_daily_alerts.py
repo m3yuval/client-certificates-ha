@@ -109,3 +109,26 @@ class DailyExpiryTest(unittest.TestCase):
         self.assertEqual(http.request.call_args.args[1], "/core/api/services/persistent_notification/dismiss")
         with self.assertRaises(ValueError):
             alerts.send_notification("synthetic-token", "", notification_id="other_service_notification")
+
+    @patch("client_certificates_ha.alerts.http.client.HTTPConnection")
+    def test_service_logs_http_outcomes_without_private_payload_or_transport_details(self, conn):
+        http = conn.return_value
+        token = "private-synthetic-token"
+        message = "secret synthetic body"
+        title = "secret synthetic title"
+        notification_id = alerts.DAILY_PREFIX + "d" * 64
+        with self.assertLogs("client_certificates_ha.alerts", level="INFO") as capture:
+            http.getresponse.return_value.status = 200
+            alerts.send_notification(token, message, notification_id=notification_id, title=title)
+            http.getresponse.return_value.status = 403
+            with self.assertRaises(OSError):
+                alerts.send_notification(token, "", notification_id=notification_id)
+            http.getresponse.side_effect = OSError("synthetic private host or callback")
+            with self.assertRaises(OSError):
+                alerts.send_notification(token, message, notification_id=notification_id, title=title)
+        self.assertIn("scope=daily action=create outcome=accepted http_status=200", capture.output[0])
+        self.assertIn("scope=daily action=dismiss outcome=rejected http_status=403", capture.output[1])
+        self.assertIn("scope=daily action=create outcome=transport_error", capture.output[2])
+        for line in capture.output:
+            for private in (token, message, title, notification_id, "synthetic private host"):
+                self.assertNotIn(private, line)

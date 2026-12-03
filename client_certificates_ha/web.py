@@ -24,7 +24,9 @@ from threading import BoundedSemaphore, Event, Lock, Thread, Timer
 from time import monotonic
 from urllib.parse import parse_qs
 
-from .alerts import expiry_band, run_checks
+from .alerts import run_checks
+from .audit import log_action
+from .presentation import PRESENTATION_CSS, dashboard_html
 from .link_setup import CoreHTTP, LinkSetup, LinkSetupError
 from .pki import MAX_BACKUP, Store
 
@@ -37,6 +39,7 @@ LOG = logging.getLogger(__name__)
 ADMIN_GROUP = "system-admin"
 USER_ID = re.compile(r"[0-9a-f]{32}")
 DECIMAL = re.compile(r"[0-9]{1,10}")
+EDIT_PATH = re.compile(r"/(rotate|rename)/([1-9A-F][0-9A-F]{0,39})")
 DELETE_PATH = re.compile(r"/delete/([1-9A-F][0-9A-F]{0,39})")
 REDOWNLOAD_PATH = re.compile(r"/download-again/([1-9A-F][0-9A-F]{0,39})")
 DOWNLOAD_PATH = re.compile(r"/download/([0-9a-f]{48})")
@@ -49,6 +52,8 @@ POST_FIELDS = {
     "/initialize": {"csrf", "ca_password", "confirm"},
     "/issue": {"csrf", "label", "ca_password", "bundle_password", "confirm", "days"},
     "/backup": {"csrf"},
+    "/rotate": {"csrf", "serial", "ca_password", "bundle_password", "confirm", "days"},
+    "/rename": {"csrf", "serial", "label", "ca_password"},
     "/restore": {"csrf", "ca_password", "backup"},
     "/delete": {"csrf", "ca_password", "serial", "confirm"},
     "/download-again": {"csrf", "ca_password", "serial"},
@@ -64,33 +69,14 @@ FORM_ERRORS = {
     "/link-revert": "Could not revert the Link trial.",
     "/initialize": "Couldn't create the CA. Check the passphrase or whether a CA already exists.",
     "/issue": "Couldn't issue the client certificate. Check the CA passphrase, device label, and requested validity.",
+    "/rotate": "Could not rotate the certificate. Check the record, passphrase and validity.",
+    "/rename": "Could not rename the record. Check the record, name and CA passphrase.",
     "/backup": "Couldn't export an encrypted backup. Check that the CA is initialized.",
     "/restore": "Couldn't restore the backup. Check the file and its CA passphrase. Restore requires an empty store.",
     "/delete": "Couldn't delete the inventory record. Check the CA passphrase and that the record still exists.",
     "/download-again": "Couldn't unlock a saved bundle. Check the CA passphrase and that an encrypted copy was kept.",
 }
-CSS = """
-:root{color-scheme:light dark;font:16px system-ui,sans-serif}
-*{box-sizing:border-box}
-body{max-width:58rem;margin:clamp(.75rem,3vw,2rem) auto;padding:0 clamp(.5rem,3vw,1rem)}
-section{border:1px solid #777;border-radius:.5rem;padding:1rem;margin:1rem 0}
-form{display:grid;grid-template-columns:minmax(0,1fr);gap:.7rem;max-width:32rem}
-label{display:grid;gap:.25rem}
-input,button{font:inherit;padding:.4rem;max-inline-size:100%;min-inline-size:0}
-button{white-space:normal;overflow-wrap:anywhere}
-button{justify-self:start}
-.cert-list{list-style:none;margin:0;padding:0;display:grid;gap:.8rem;
-grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))}
-.cert-card{border:1px solid #777;border-radius:.5rem;padding:.8rem;min-width:0;overflow-wrap:anywhere}
-.cert-card h3{margin:0 0 .45rem}
-.cert-facts{display:flex;flex-wrap:wrap;gap:.35rem .85rem;margin:0 0 .55rem}
-.cert-card details{margin:.35rem 0}
-.cert-card summary{padding:.35rem 0;cursor:pointer}
-.cert-actions{display:flex;flex-wrap:wrap;gap:.35rem 1rem;align-items:center}
-.cert-actions a{display:inline-flex;min-height:2.75rem;align-items:center}
-code{overflow-wrap:anywhere}
-.status{background:#805014;color:white;padding:.75rem;border-radius:.3rem}
-"""
+CSS = PRESENTATION_CSS
 CSS_HASH = base64.b64encode(hashlib.sha256(CSS.encode()).digest()).decode()
 CSP = (
     "default-src 'none'; base-uri 'none'; object-src 'none'; "
@@ -349,11 +335,69 @@ class IngressHandler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self._respond(code, b"Request rejected.\n")
 
+    def _audit_response(self, code: int, *, transfer_complete: bool = True) -> None:
+        method = getattr(self, "command", None)
+        path = getattr(self, "path", "")
+        if method not in {"GET", "POST"}:
+            return
+        actor = getattr(self, "_audit_actor", None)
+        target = getattr(self, "_audit_serial", None)
+        action = "unknown"
+        if method == "POST" and path in POST_FIELDS:
+            action = path.lstrip("/").replace("-", "_")
+        elif method == "GET":
+            if path == "/":
+                action = "view_inventory"
+            elif path == "/link-setup":
+                action = "view_link_setup"
+            elif path == "/ca.pem":
+                action = "export_public_ca"
+            elif (match := EDIT_PATH.fullmatch(path)) is not None:
+                action, target = "view_" + match[1], match[2]
+            elif (match := DELETE_PATH.fullmatch(path)) is not None:
+                action, target = "view_delete", match[1]
+            elif (match := REDOWNLOAD_PATH.fullmatch(path)) is not None:
+                action, target = "view_saved_bundle", match[1]
+            elif DOWNLOAD_PATH.fullmatch(path):
+                action = "fetch_download"
+        if not transfer_complete and method == "GET" and code < 400:
+            log_action(action, "error", actor=actor, target=target if actor else None)
+            return
+        if 200 <= code < 400:
+            outcome = "success"
+        elif code in (401, 403):
+            outcome = "denied"
+        elif code == 404:
+            outcome = "not_found"
+        elif code == 503:
+            outcome = "unavailable"
+        elif code >= 500:
+            outcome = "error"
+        else:
+            outcome = "rejected"
+        log_action(action, outcome, actor=actor, target=target if actor else None, http_status=int(code))
+
     def _respond(
         self, code: int, body: bytes, *, content_type: str = "text/plain; charset=utf-8",
         filename: str | None = None, location: str | None = None, csp: str = CSP,
     ) -> None:
         self.close_connection = True
+        # POST effects have already occurred. Record them even if the client
+        # disconnects while receiving the answer. GET delivery is logged after
+        # sending it and does not imply Android successfully saved a file.
+        if getattr(self, "command", None) == "POST":
+            self._audit_response(code)
+        try:
+            self._write_response(code, body, content_type, filename, location, csp)
+        except OSError:
+            if getattr(self, "command", None) == "GET":
+                self._audit_response(code, transfer_complete=False)
+            return
+        if getattr(self, "command", None) == "GET":
+            self._audit_response(code)
+
+    def _write_response(self, code: int, body: bytes, content_type: str, filename: str | None,
+                        location: str | None, csp: str) -> None:
         self.send_response_only(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -399,6 +443,7 @@ class IngressHandler(BaseHTTPRequestHandler):
         if not self.server.supported_supervisor():
             self._respond(HTTPStatus.SERVICE_UNAVAILABLE, f"Requires Home Assistant Supervisor {MIN_SUPERVISOR_TEXT} or newer.\n".encode())
             return None
+        self._audit_actor = user_id
         return user_id
 
     def _dashboard(self, user_id: str, message: str = "", code: int = 200) -> None:
@@ -419,6 +464,8 @@ class IngressHandler(BaseHTTPRequestHandler):
                               filename="client-ca.pem")
             elif match := DOWNLOAD_PATH.fullmatch(self.path):
                 self._send_download(user_id, match[1])
+            elif match := EDIT_PATH.fullmatch(self.path):
+                self._edit_form(user_id, match[2], match[1])
             elif match := DELETE_PATH.fullmatch(self.path):
                 self._record_form(user_id, match[1], delete=True)
             elif match := REDOWNLOAD_PATH.fullmatch(self.path):
@@ -466,6 +513,43 @@ class IngressHandler(BaseHTTPRequestHandler):
         body, media, filename = payload
         self._respond(200, body, content_type=media, filename=filename)
 
+    def _edit_form(self, user_id: str, serial: str, action: str) -> None:
+        row = next((record for record in self.server.store.status()["devices"] if record["serial"] == serial), None)
+        if row is None:
+            self._respond(404, b"Certificate record not found.\n")
+            return
+        csrf = self.server.csrf_token(user_id)
+        hidden = (
+            f'<input type="hidden" name="csrf" value="{csrf}">'
+            f'<input type="hidden" name="serial" value="{serial}">'
+        )
+        label = escape(row["label"], quote=True)
+        ca = _password("ca_password", "CA passphrase")
+        if action == "rotate":
+            title = "Rotate certificate"
+            content = f"""
+<section>
+<p><strong>{label}</strong></p>
+<p>Creates a new certificate and private key with this name. Install and test the new one before removing the old record. The old certificate is not revoked.</p>
+<form method="post" action="../rotate">{hidden}
+<label>Validity (days)<input name="days" type="number" min="1" max="365" value="365" required></label>
+{ca}{_password("bundle_password", "New bundle passphrase", new=True)}
+{_password("confirm", "Confirm bundle passphrase", new=True)}
+<label><span><input type="checkbox" name="retain" value="yes" checked> Keep an encrypted copy</span></label>
+<button type="submit">Create replacement</button></form>
+</section>"""
+        else:
+            title = "Rename certificate"
+            content = f"""
+<section>
+<p>Changes the display name only. The installed certificate and saved bundle stay the same.</p>
+<form method="post" action="../rename">{hidden}
+<label>Display name<input name="label" maxlength="64" value="{label}" required></label>
+{ca}<button type="submit">Save name</button></form>
+</section>"""
+        body = _page(title, content + '<p><a href="../">Back to certificates</a></p>')
+        self._respond(200, body.encode(), content_type="text/html; charset=utf-8")
+
     def _record_form(self, user_id: str, serial: str, *, delete: bool) -> None:
         record = next((item for item in self.server.store.status()["devices"] if item["serial"] == serial), None)
         if record is None or not (delete or record.get("retained", False)):
@@ -479,9 +563,7 @@ class IngressHandler(BaseHTTPRequestHandler):
         if delete:
             html = _page("Delete inventory record", f"""
 <p>Delete the local record for <strong>{escape(record['label'])}</strong>, serial <code>{serial}</code>?</p>
-<p><strong>This does not revoke or disable the certificate.</strong> Existing copies may still be accepted.
-The record and any saved bundle are removed from the current inventory. Expiry alerts stop tracking it.
-Older backups may still contain both.</p>
+<p><strong>Deleting does not revoke the certificate.</strong> Removes this record, its saved copy, and its reminders. Older backups are unchanged.</p>
 <form method="post" action="../delete">
 {shared_fields}
 <label><span><input type="checkbox" name="confirm" value="yes" required>
@@ -490,8 +572,8 @@ I understand this deletes only the local record and does not revoke the certific
 </form><p><a href="../">Cancel and return to inventory</a></p>""")
         else:
             html = _page("Download saved client certificate", f"""
-<p>Retrieve the original encrypted bundle for <strong>{escape(record['label'])}</strong>, serial <code>{serial}</code>.</p>
-<p>The CA passphrase unlocks the saved copy; the original bundle passphrase is still needed to import it.</p>
+<p><strong>{escape(record['label'])}</strong> · <code>{serial}</code></p>
+<p>Unlock with the CA passphrase. Install with the original bundle passphrase.</p>
 <form method="post" action="../download-again">
 {shared_fields}<button type="submit">Unlock saved bundle</button>
 </form><p><a href="../">Cancel and return to inventory</a></p>""")
@@ -522,7 +604,7 @@ I understand this deletes only the local record and does not revoke the certific
                 raise FormError("Duplicate field.")
             fields = {key: values[0] for key, values in parsed.items()}
         expected_fields = POST_FIELDS[path]
-        if fields.keys() != expected_fields and (path != "/issue" or fields.keys() != (expected_fields | {"retain"})):
+        if fields.keys() != expected_fields and (path not in {"/issue", "/rotate"} or fields.keys() != (expected_fields | {"retain"})):
             raise FormError("Invalid form fields.")
         return fields
 
@@ -544,6 +626,8 @@ I understand this deletes only the local record and does not revoke the certific
             ):
                 self._respond(403, b"Form expired. Open Client Certificates again and retry.\n")
                 return
+            if isinstance(serial := fields.get("serial"), str):
+                self._audit_serial = serial
             self._apply(fields, user_id)
         except LinkSetupError as error:
             self._link_page(user_id, str(error), 409)
@@ -595,23 +679,37 @@ I understand this deletes only the local record and does not revoke the certific
                 raise FormError("The CA passphrases do not match.")
             store.initialize(password)
             self._respond(303, b"", location="./")
-        elif self.path == "/issue":
+        elif self.path in {"/issue", "/rotate"}:
             bundle_password = _text(fields["bundle_password"])
             if bundle_password != _text(fields["confirm"]):
                 raise FormError("The bundle passphrases do not match.")
             raw_days = _text(fields["days"])
             if not re.fullmatch(r"[0-9]{1,3}", raw_days) or not 1 <= int(raw_days) <= 365:
                 raise FormError("Validity must be 1–365 days.")
-            label = _text(fields["label"])
             ca_password = _text(fields["ca_password"])
             if fields.get("retain", "yes") != "yes":
                 raise FormError("Invalid encrypted copy option.")
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", label).strip("-_")[:40]
-            filename = f"{slug or 'client'}-{secrets.token_hex(6)}.p12"
+            days = int(raw_days)
+            retain = "retain" in fields
+            if self.path == "/issue":
+                label = _text(fields["label"])
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", label).strip("-_")[:40]
+                filename = f"{slug or 'client'}-{secrets.token_hex(6)}.p12"
+                def produce() -> bytes:
+                    return self._issue_bundle(label, ca_password, bundle_password, days, retain)
+            else:
+                serial = _text(fields["serial"])
+                filename = f"client-rotation-{secrets.token_hex(6)}.p12"
+                def produce() -> bytes:
+                    result = store.rotate(serial, ca_password, bundle_password, days=days, retain=retain)
+                    self.server.inventory_changed()
+                    return result
             self._prepare_download(
-                user_id, lambda: self._issue_bundle(label, ca_password, bundle_password, int(raw_days), "retain" in fields),
-                "application/x-pkcs12", filename, "Download client certificate (.p12)",
+                user_id, produce, "application/x-pkcs12", filename, "Download client certificate (.p12)",
             )
+        elif self.path == "/rename":
+            store.rename(_text(fields["serial"]), _text(fields["label"]), _text(fields["ca_password"]))
+            self._respond(303, b"", location="./")
         elif self.path == "/backup":
             self._prepare_download(
                 user_id, store.export_backup, "application/octet-stream",
@@ -732,101 +830,7 @@ allowed and blocked connections. The normal Home Assistant login is still requir
 
 
 def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str, *, daily_alerts: bool = True) -> str:
-    """Render local HTML; every dynamic value other than trusted markup is escaped."""
-
-    hidden = f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">'
-    error = f'<p class="status" role="alert">{escape(message)}</p>' if message else ""
-    notices = "On" if notifications else "Off"
-    daily = "On: every day from 60 days before expiry until the record is deleted" if daily_alerts else "Off"
-    ca = snapshot["ca"]
-    if ca:
-        now = datetime.now(UTC)
-        cards = []
-        seen = set()
-        for device in reversed(snapshot["devices"]):
-            band = (expiry_band(device["expires"], now) or "Valid").capitalize()
-            label = device["label"]
-            generation = "Earlier issuance" if label in seen else "Latest issued"
-            seen.add(label)
-            serial = escape(device["serial"], quote=True)
-            expires = escape(device["expires"], quote=True)
-            date = datetime.fromisoformat(device["expires"]).astimezone(UTC).date().isoformat()
-            saved = (f'<a href="download-again/{serial}">Download again</a>'
-                     if device.get("retained") else "<span>No saved bundle</span>")
-            cards.append(f"""
-<li class="cert-card">
-<h3>{escape(label)}</h3>
-<p class="cert-facts"><strong>{escape(band)}</strong><span>{generation}</span></p>
-<p>Expires <time datetime="{expires}" title="{expires}">{date}</time> (UTC)</p>
-<details><summary>Certificate serial</summary><code>{serial}</code></details>
-<div class="cert-actions">{saved}<a href="delete/{serial}">Delete record</a></div>
-</li>""")
-        inventory = ('<ul class="cert-list" role="list">' + "".join(cards) + "</ul>"
-                     if cards else "<p>No client certificates yet.</p>")
-        ca_state = escape((expiry_band(ca["expires"], now) or "Valid").capitalize())
-        contents = f"""
-<section>
-<h2>Certificate authority</h2>
-<p>Expires: {escape(ca["expires"])} ({ca_state})</p>
-<p>SHA-256 fingerprint: <code>{escape(ca["fingerprint"])}</code></p>
-<p><a href="link-setup">Set up Home Assistant Link</a></p>
-<p><a href="ca.pem">Download public CA certificate (PEM)</a></p>
-<form method="post" action="backup">{hidden}<button type="submit">Prepare encrypted CA backup</button></form>
-<p>Keep the backup offline and the CA passphrase separately. If you lose that passphrase,
-you cannot restore this backup or issue more certificates from this CA.</p>
-</section>
-<section>
-<h2>Client certificates</h2>
-{inventory}
-<p>The inventory shows issuances, not which certificate is installed or accepted by a verifier.</p>
-</section>
-<section>
-<h2>Issue or renew a client certificate</h2>
-<p>Use the same device label to renew. Both issuances remain in the inventory.
-Renewal does not revoke the previous certificate, which may remain valid until it expires.
-After issuance, tap the download link promptly. The private key cannot be downloaded later unless you save an encrypted copy.
-Use a different passphrase from the CA.</p>
-<form method="post" action="issue">
-{hidden}
-<label>Device label<input name="label" maxlength="64" required></label>
-<label>Validity (days)<input name="days" type="number" min="1" max="365" value="365" required></label>
-{_password("ca_password", "CA passphrase")}
-{_password("bundle_password", "New bundle passphrase", new=True)}
-{_password("confirm", "Confirm bundle passphrase", new=True)}
-<label><span><input type="checkbox" name="retain" value="yes" checked> Keep an encrypted copy to allow future re-download</span></label>
-<p>A saved bundle includes a private key and will be included in encrypted backups.
-Uncheck this to issue without saving a copy. Previously issued bundles cannot be recovered if no copy was saved.</p>
-<button type="submit">Issue certificate</button>
-</form>
-</section>"""
-    else:
-        contents = f"""
-<section>
-<h2>Create a certificate authority</h2>
-<p>Choose a strong, unique CA passphrase, at least 12 characters. Keep it offline;
-you will need it to issue certificates or restore an encrypted CA backup.</p>
-<form method="post" action="initialize">
-{hidden}
-{_password("ca_password", "New CA passphrase", new=True)}
-{_password("confirm", "Confirm CA passphrase", new=True)}
-<button type="submit">Create CA</button>
-</form>
-</section>
-<section>
-<h2>Restore from backup</h2>
-<p>With no CA configured you can restore an encrypted CA backup and its certificate inventory.</p>
-<form method="post" action="restore" enctype="multipart/form-data">
-{hidden}
-<label>Encrypted backup file<input type="file" name="backup" accept=".backup" required></label>
-{_password("ca_password", "Original CA passphrase")}
-<button type="submit">Restore CA</button>
-</form>
-</section>"""
-    return _page("Client Certificates", f"""
-<p>Manage a local certificate authority and client certificates. This app does not configure a verifier or change access policy.</p>
-<p>Critical expiry reminders: {daily}.</p>
-<p>Optional expiry summary: {notices}.</p>
-{error}{contents}""")
+    return _page("Client Certificates", dashboard_html(snapshot, csrf, notifications, message, daily_alerts=daily_alerts))
 
 
 def _page(title: str, content: str, *, script: str = "") -> str:
@@ -879,7 +883,7 @@ def _supported_supervisor(token: str) -> bool:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     os.umask(0o077)
     data = Path("/data")
     store = Store(data / "pki")

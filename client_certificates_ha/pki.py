@@ -257,7 +257,16 @@ class Store:
 
     def issue(self, label: str, ca_password: str, bundle_password: str, days: int = 365,
               *, retain: bool = False) -> bytes:
-        label = _label(label)
+        return self._issue(_label(label), ca_password, bundle_password, days, retain=retain)
+
+    def rotate(self, serial: str, ca_password: str, bundle_password: str,
+               *, days: int = 365, retain: bool = False) -> bytes:
+        """Issue a fresh key and certificate with the current label of a record."""
+        return self._issue(None, ca_password, bundle_password, days,
+                           retain=retain, source_serial=_serial(serial))
+
+    def _issue(self, label: str | None, ca_password: str, bundle_password: str, days: int,
+               *, retain: bool, source_serial: str | None = None) -> bytes:
         pw, bundle_pw = _password(ca_password), _password(bundle_password)
         if pw == bundle_pw:
             raise ValueError("Use a different passphrase for the device bundle.")
@@ -267,6 +276,9 @@ class Store:
             raise ValueError("Invalid retention choice.")
         with self._lock():
             content, ca, key = self._unlock(pw)
+            if source_serial is not None:
+                label = self._record(content, source_serial)["label"]
+            assert label is not None
             if retain and len(content.get("bundles", {})) >= MAX_RETAINED_BUNDLES:
                 raise ValueError("Retained bundle storage is full.")
             now = _now()
@@ -292,6 +304,23 @@ class Store:
             content["devices"].append(record)
             self._write(content, _seal(content, pw))
             return bundle
+
+    @staticmethod
+    def _record(content, serial):
+        for record in content["devices"]:
+            if record["serial"] == serial:
+                return record
+        raise ValueError("No certificate record with that serial.")
+
+    def rename(self, serial: str, label: str, ca_password: str) -> None:
+        """Change the inventory label without changing signed or retained material."""
+        serial, label, pw = _serial(serial), _label(label), _password(ca_password)
+        with self._lock():
+            content, _, _ = self._unlock(pw, require_current=False)
+            record = self._record(content, serial)
+            if record["label"] != label:
+                record["label"] = label
+                self._write(content, _seal(content, pw))
 
     def download(self, serial: str, ca_password: str) -> bytes:
         """Return the unchanged, still password-encrypted PKCS#12 for an opt-in entry."""

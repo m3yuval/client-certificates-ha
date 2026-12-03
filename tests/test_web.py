@@ -312,6 +312,73 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(self.form("/delete", {**fields, "confirm": "yes"})[0], 303)
         self.assertEqual(self.http("GET", route)[0], 404)
 
+    def test_ingress_audit_records_operations_without_raw_context(self):
+        csrf = self.initialize()
+        data = {"csrf": csrf, "label": LABEL, "ca_password": CA_PASSWORD,
+                "bundle_password": BUNDLE_PASSWORD, "confirm": BUNDLE_PASSWORD, "days": 7}
+        with self.assertLogs("client_certificates_ha.audit", level="INFO") as captured:
+            self.assertEqual(self.form("/issue", data, admin=ADMIN_2)[0], 403)
+            route = self.download_path(self.form("/issue", data))
+            self.assertEqual(self.http("GET", route)[0], 200)
+        logs = "\n".join(captured.output)
+        for term in ("issue", "denied", "success", "fetch_download"):
+            self.assertIn(term, logs)
+        for private in (LABEL, CA_PASSWORD, BUNDLE_PASSWORD, ADMIN["X-Remote-User-Id"], csrf, route, route.split("/")[-1]):
+            self.assertNotIn(private, logs)
+
+    def test_59_day_issuance_notifies_worker_and_appears_in_same_day_check(self):
+        from datetime import datetime, UTC
+        changed = []
+        self.server.inventory_changed = lambda: changed.append(True)
+        csrf = self.initialize()
+        data = {"csrf": csrf, "label": LABEL, "ca_password": CA_PASSWORD,
+                "bundle_password": BUNDLE_PASSWORD, "confirm": BUNDLE_PASSWORD, "days": 59}
+        self.assertEqual(self.form("/issue", data)[0], 200)
+        self.assertEqual(changed, [True])
+        messages = []
+        alerts.check_daily(self.store.status(), self.tmp / "daily.json",
+                           lambda *notice: messages.append(notice), now=datetime.now(UTC))
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Critical:", messages[0][1])
+
+    def test_rename_then_rotate_through_ingress_keeps_the_old_bundle(self):
+        csrf = self.initialize()
+        first_path = self.download_path(self.issue(csrf, retain=True))
+        first_bundle = self.http("GET", first_path)[2]
+        first_key, first_cert, _ = pkcs12.load_key_and_certificates(first_bundle, BUNDLE_PASSWORD.encode())
+        serial = format(first_cert.serial_number, "X")
+        rename_get = self.http("GET", "/rename/" + serial)
+        self.assertEqual(rename_get[0], 200)
+        self.assertIn(b'display name only', rename_get[2])
+        self.assertIn(b'Sample tablet &lt;img&gt;', rename_get[2])
+        self.assertEqual(self.http("GET", "/rotate/" + serial, headers=NON_ADMIN)[0], 403)
+        label = 'New tablet <tag>'
+        fields = {"csrf": csrf, "serial": serial, "ca_password": CA_PASSWORD, "label": label}
+        self.assertEqual(self.form("/rename", fields, admin=ADMIN_2)[0], 403)
+        self.assertEqual(self.form("/rename", {**fields, "ca_password": "Wrong sample password"})[0], 400)
+        self.assertEqual(self.form("/rename", fields)[0], 303)
+        self.assertEqual(self.store.status()["devices"][0]["label"], label)
+        rotation_page = self.http("GET", "/rotate/" + serial)[2]
+        self.assertIn(b"New tablet &lt;tag&gt;", rotation_page)
+        self.assertIn(b"old certificate is not revoked", rotation_page)
+        fresh_password = "Synthetic replacement phrase"
+        data = {"csrf": csrf, "serial": serial, "ca_password": CA_PASSWORD, "bundle_password": fresh_password,
+                "confirm": fresh_password, "days": 90, "retain": "yes"}
+        self.assertEqual(self.form("/rotate", data, extra={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(self.form("/rotate", {**data, "label": "forged display name"})[0], 400)
+        self.assertEqual(self.form("/rotate", {**data, "serial": "ABCD"})[0], 400)
+        self.assertEqual(len(self.store.status()["devices"]), 1)
+        rotated_path = self.download_path(self.form("/rotate", data), post_path="rotate")
+        self.assertEqual(self.http("GET", rotated_path, headers=ADMIN_2)[0], 404)
+        replacement = self.http("GET", rotated_path)[2]
+        key, cert, authorities = pkcs12.load_key_and_certificates(replacement, fresh_password.encode())
+        self.assertNotEqual(key.public_key().public_numbers(), first_key.public_key().public_numbers())
+        self.assertNotEqual(cert.serial_number, first_cert.serial_number)
+        self.assertEqual(cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value, label)
+        cert.verify_directly_issued_by(authorities[0])
+        self.assertEqual(len(self.store.status()["devices"]), 2)
+        self.assertEqual(self.store.download(serial, CA_PASSWORD), first_bundle)
+
     def test_backup_export_and_upload_are_protected(self):
         csrf = self.initialize()
         self.assertEqual(self.form("/backup", {"csrf": "0" * 64})[0], 403)

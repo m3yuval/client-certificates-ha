@@ -228,6 +228,92 @@ class PkiTests(unittest.TestCase):
         self.store.delete(initial["devices"][0]["serial"], CA)
         self.assertEqual(self.store.status(), {"ca": initial["ca"], "devices": []})
 
+    def test_rename_only_changes_selected_label_and_keeps_original_bundle(self):
+        saved = self.store.issue("Original", CA, DEVICE, retain=True)
+        self.store.issue("Original", CA, DEVICE)
+        before = self.store.status()["devices"]
+        self.store.rename(before[0]["serial"], "New display label", CA)
+        reopened = pki.Store(self.store.root)
+        self.assertEqual(reopened.status()["devices"],
+                         [{**before[0], "label": "New display label"}, before[1]])
+        self.assertEqual(reopened.download(before[0]["serial"], CA), saved)
+        _, original, _ = pkcs12.load_key_and_certificates(saved, DEVICE.encode())
+        self.assertEqual(original.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value,
+                         "Original")
+        restored = pki.Store(self.directory / "renamed-restore")
+        restored.restore_backup(reopened.export_backup(), CA)
+        self.assertEqual(restored.status(), reopened.status())
+        self.assertEqual(restored.download(before[0]["serial"], CA), saved)
+
+    def test_rotate_uses_current_label_and_preserves_previous_issuance(self):
+        original = self.store.issue("Original", CA, DEVICE, days=1, retain=True)
+        serial = self.store.status()["devices"][0]["serial"]
+        self.store.rename(serial, "Current display label", CA)
+        before, = self.store.status()["devices"]
+        self.clock.return_value = NOW + timedelta(days=2)
+        new_password = "new-synthetic-device-passphrase"
+        replacement = self.store.rotate(serial, CA, new_password, days=45, retain=True)
+        old_key, old_leaf, _ = pkcs12.load_key_and_certificates(original, DEVICE.encode())
+        new_key, new_leaf, chain = pkcs12.load_key_and_certificates(replacement, new_password.encode())
+        authority = x509.load_pem_x509_certificate(self.store.ca_pem())
+        self.assertEqual(chain, [authority])
+        old_leaf.verify_directly_issued_by(authority)
+        new_leaf.verify_directly_issued_by(authority)
+        self.assertNotEqual(old_leaf.serial_number, new_leaf.serial_number)
+        self.assertNotEqual(old_key.public_key().public_numbers(), new_key.public_key().public_numbers())
+        self.assertEqual(new_leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value,
+                         "Current display label")
+        self.assertEqual(new_leaf.not_valid_after_utc, NOW + timedelta(days=47))
+        old_row, new_row = self.store.status()["devices"]
+        self.assertEqual(old_row, before)
+        self.assertEqual(new_row, {"label": "Current display label",
+                                   "serial": format(new_leaf.serial_number, "X"),
+                                   "expires": new_leaf.not_valid_after_utc.isoformat(),
+                                   "retained": True})
+        self.assertEqual(self.store.download(serial, CA), original)
+        self.assertEqual(self.store.download(new_row["serial"], CA), replacement)
+
+    def test_rotate_and_rename_rejections_leave_snapshot_unchanged(self):
+        self.store.issue("Kept", CA, DEVICE, retain=True)
+        serial = self.store.status()["devices"][0]["serial"]
+        unknown = "A" if serial != "A" else "B"
+        before = self.store.path.read_bytes()
+        operations = (
+            lambda: self.store.rename(serial, "Fixture", "wrong-ca-passphrase"),
+            lambda: self.store.rename(unknown, "Fixture", CA),
+            lambda: self.store.rename(serial, "x" * 65, CA),
+            lambda: self.store.rotate(serial, "wrong-ca-passphrase", DEVICE),
+            lambda: self.store.rotate(unknown, CA, DEVICE),
+            lambda: self.store.rotate("0"+serial, CA, DEVICE),
+            lambda: self.store.rotate(serial, CA, CA),
+            lambda: self.store.rotate(serial, CA, DEVICE, days=366),
+            lambda: self.store.rotate(serial, CA, DEVICE, retain="yes"),
+        )
+        for operation in operations:
+            with self.assertRaises(ValueError):
+                operation()
+            self.assertEqual(self.store.path.read_bytes(), before)
+        with patch.object(pki, "MAX_RETAINED_BUNDLES", 1):
+            with self.assertRaisesRegex(ValueError, "storage is full"):
+                self.store.rotate(serial, CA, DEVICE, retain=True)
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.store.delete(serial, CA)
+        deleted = self.store.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "No certificate record"):
+            self.store.rotate(serial, CA, DEVICE)
+        self.assertEqual(self.store.path.read_bytes(), deleted)
+
+    def test_rename_after_ca_expiry_does_not_allow_rotation(self):
+        self.store.issue("Old display label", CA, DEVICE)
+        serial = self.store.status()["devices"][0]["serial"]
+        self.clock.return_value = NOW + timedelta(days=3650)
+        self.store.rename(serial, "Archive label", CA)
+        self.assertEqual(self.store.status()["devices"][0]["label"], "Archive label")
+        before = self.store.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.store.rotate(serial, CA, DEVICE)
+        self.assertEqual(self.store.path.read_bytes(), before)
+
     def test_backup_restore_and_tamper(self):
         self.store.issue("Fixture Label", CA, DEVICE)
         blob = self.store.export_backup()
@@ -266,3 +352,9 @@ class PkiTests(unittest.TestCase):
             self.store.issue("Next", CA, DEVICE)
         with self.assertRaisesRegex(ValueError, "Stored index does not match"):
             self.store.delete("A", CA)
+        before = self.store.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Stored index does not match"):
+            self.store.rename("A", "Changed fake", CA)
+        with self.assertRaisesRegex(ValueError, "Stored index does not match"):
+            self.store.rotate("A", CA, DEVICE)
+        self.assertEqual(self.store.path.read_bytes(), before)

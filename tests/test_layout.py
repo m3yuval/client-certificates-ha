@@ -1,36 +1,77 @@
 """Synthetic fixtures for the responsive inventory markup."""
 import unittest
+from datetime import UTC, datetime
+from urllib.parse import urljoin
+from unittest.mock import patch
 
-from client_certificates_ha.web import _dashboard_html, CSS
+from client_certificates_ha.presentation import PRESENTATION_CSS, dashboard_html
 
 
 class LayoutTests(unittest.TestCase):
-    def test_certificates_show_core_facts_actions_and_expandable_details(self):
+    def setUp(self):
+        self.expires = "2099-12-31T12:34:56+00:00"
+        self.ca = {"expires": self.expires, "fingerprint": "AA:BB"}
+
+    def test_certificates_show_core_facts_with_compact_actions(self):
         serial = "AB" * 20
-        expires = "2099-12-31T12:34:56+00:00"
-        page = _dashboard_html({
-            "ca": {"expires": expires, "fingerprint": "AA:BB"},
+        html = dashboard_html({
+            "ca": self.ca,
             "devices": [
-                {"label": "Demo <phone>", "serial": serial, "expires": expires, "retained": True},
-                {"label": "Demo <phone>", "serial": "FF12", "expires": expires, "retained": False},
+                {"label": "Demo <phone>", "serial": serial, "expires": self.expires, "retained": True},
+                {"label": "Demo <phone>", "serial": "FF12", "expires": self.expires, "retained": False},
             ],
         }, "test-csrf", False, "")
-        self.assertIn('class="cert-list" role="list"', page)
-        self.assertEqual(page.count('class="cert-card"'), 2)
-        self.assertNotIn("<table", page)
-        self.assertIn("<h3>Demo &lt;phone&gt;</h3>", page)
-        self.assertIn(f'<time datetime="{expires}" title="{expires}">2099-12-31</time>', page)
-        self.assertIn(f'<details><summary>Certificate serial</summary><code>{serial}</code></details>', page)
-        self.assertIn(f'href="download-again/{serial}"', page)
-        self.assertIn(f'href="delete/{serial}"', page)
-        self.assertNotIn('href="download-again/FF12"', page)
-        self.assertIn("No saved bundle", page)
-        self.assertIn("minmax(min(100%,22rem),1fr)", CSS)
+        self.assertIn('class="cert-list" role="list"', html)
+        self.assertEqual(html.count('class="cert-card"'), 2)
+        self.assertNotIn("<table", html)
+        self.assertIn("<h3>Demo &lt;phone&gt;</h3>", html)
+        self.assertIn(f'<time datetime="{self.expires}" title="{self.expires}">2099-12-31</time>', html)
+        self.assertIn(f'Certificate details</summary><p class="metadata">Earlier issuance<br>Serial <code>{serial}</code>', html)
+        self.assertIn(f'class="action primary" href="rotate/{serial}"', html)
+        self.assertIn(f'href="rename/{serial}"', html)
+        self.assertIn(f'href="download-again/{serial}"', html)
+        self.assertIn(f'href="delete/{serial}"', html)
+        self.assertNotIn('href="download-again/FF12"', html)
+        self.assertIn("No saved bundle", html)
+        self.assertIn("minmax(min(100%,21rem),1fr)", PRESENTATION_CSS)
+        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", PRESENTATION_CSS)
+        ingress = "https://synthetic.example.invalid/api/hassio_ingress/example/"
+        self.assertEqual(urljoin(ingress, f"rotate/{serial}"), ingress + f"rotate/{serial}")
 
-    def test_empty_inventory_is_plain_text(self):
-        page = _dashboard_html(
-            {"ca": {"expires": "2099-12-31T00:00:00+00:00", "fingerprint": "AA"}, "devices": []},
-            "test-csrf", False, "",
-        )
-        self.assertIn("No client certificates yet.", page)
-        self.assertNotIn('class="cert-card"', page)
+    def test_expiry_is_color_coded_and_visible_without_expanding(self):
+        now = datetime(2027, 4, 1, tzinfo=UTC)
+        with patch("client_certificates_ha.presentation.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            html = dashboard_html({
+                "ca": self.ca,
+                "devices": [
+                    {"label": "One", "serial": "AB", "expires": "2027-03-31T00:00:00+00:00"},
+                    {"label": "Two", "serial": "BC", "expires": "2027-04-02T00:00:00+00:00"},
+                ],
+            }, "test-csrf", True, "", daily_alerts=True)
+        self.assertIn('class="pill danger">Expired</span>', html)
+        self.assertIn('class="pill warn">Expires soon</span>', html)
+        self.assertIn("Daily expiry alerts on · from 60 days", html)
+        self.assertIn("Expiry summary on", html)
+        self.assertIn("@media(prefers-color-scheme:dark)", PRESENTATION_CSS)
+        self.assertIn(":focus-visible", PRESENTATION_CSS)
+
+    def test_empty_inventory_lists_core_controls_and_collapses_technical_details(self):
+        html = dashboard_html({"ca": self.ca, "devices": []}, "test-csrf", False, "")
+        self.assertIn("No client certificates yet.", html)
+        self.assertNotIn('class="cert-card"', html)
+        self.assertIn('<details class="ca-details">', html)
+        self.assertIn('<details open>', html)
+        self.assertIn('href="link-setup"', html)
+        self.assertIn('href="ca.pem"', html)
+        self.assertIn('action="backup"', html)
+        self.assertIn('action="issue"', html)
+
+    def test_initial_setup_and_untrusted_content_remain_safe(self):
+        html = dashboard_html({"ca": None, "devices": []}, 'x" autofocus', False, "<script>test</script>")
+        self.assertIn('action="initialize"', html)
+        self.assertIn('action="restore" enctype="multipart/form-data"', html)
+        self.assertIn('value="x&quot; autofocus"', html)
+        self.assertIn("&lt;script&gt;test&lt;/script&gt;", html)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("<html", html)

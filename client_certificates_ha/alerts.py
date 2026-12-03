@@ -62,6 +62,7 @@ def send_notification(token: str, message: str, *, notification_id: str = NOTIFI
     """Create/update an app notification, or dismiss it with an empty message."""
     if notification_id != NOTIFICATION_ID and not DAILY_ID.fullmatch(notification_id):
         raise ValueError("Not a notification owned by this app")
+    scope = "summary" if notification_id == NOTIFICATION_ID else "daily"
     body = {"notification_id": notification_id}
     if message:
         action = "create"
@@ -71,18 +72,25 @@ def send_notification(token: str, message: str, *, notification_id: str = NOTIFI
     # Fixed destination; http.client doesn't use ambient proxies or follow redirects.
     conn = http.client.HTTPConnection("supervisor", 80, timeout=5)
     try:
-        conn.request(
-            "POST",
-            f"/core/api/services/persistent_notification/{action}",
-            body=json.dumps(body).encode(),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-        )
-        response = conn.getresponse()
-        if not 200 <= response.status < 300:
+        try:
+            conn.request(
+                "POST",
+                f"/core/api/services/persistent_notification/{action}",
+                body=json.dumps(body).encode(),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            status = conn.getresponse().status
+        except (OSError, http.client.HTTPException):
+            # The exception can contain private transport or HTTP details.
+            LOGGER.warning("Expiry notification scope=%s action=%s outcome=transport_error", scope, action)
+            raise OSError("Home Assistant notification transport failed") from None
+        if not 200 <= status < 300:
+            LOGGER.warning("Expiry notification scope=%s action=%s outcome=rejected http_status=%d", scope, action, status)
             raise OSError("Home Assistant rejected the notification")
+        LOGGER.info("Expiry notification scope=%s action=%s outcome=accepted http_status=%d", scope, action, status)
     finally:
         conn.close()
 
@@ -190,6 +198,7 @@ def run_checks(
     *, changed: Event, summary: bool, daily: bool,
 ) -> None:
     daily_path = state_path.with_name("expiry-daily-state.json")
+    LOGGER.info("Certificate expiry worker started daily=%s summary=%s", daily, summary)
     while not stop.is_set():
         changed.clear()
         try:

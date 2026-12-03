@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- Rotate from a certificate card: issue a new key and certificate under the same name without deleting the old record.
+- Rename a certificate’s display label without changing the signed certificate or original bundle.
+- Simplify the dashboard and make certificate actions easier to find on mobile.
+- Write privacy-preserving action outcomes to the app log and improve expiry-alert diagnostics.
+
 ## 0.1.8
 
 - Show a daily critical Home Assistant reminder for each client certificate from 60 days before expiry until its record is deleted. This also covers expired and existing records.
