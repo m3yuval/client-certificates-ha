@@ -148,7 +148,7 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(self.http("GET", "/link-setup")[0], 200)
         self.assertIsNone(core.state["pending"])
         self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"})[0], 409)
-        self.assertEqual(self.issue(csrf)[0], 200)
+        self.store.issue(LABEL, CA_PASSWORD, BUNDLE_PASSWORD, days=7)
         self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"}, admin=ADMIN_2)[0], 403)
         self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "no"})[0], 409)
         self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"},
@@ -167,7 +167,7 @@ class IngressTest(unittest.TestCase):
         core.state["stable"].update(ssl_certificate="/ssl/test.pem", ssl_key="/ssl/test-key.pem")
         self.server.link_setup = LinkSetup(core, self.tmp)
         csrf = self.initialize()
-        self.assertEqual(self.issue(csrf)[0], 200)
+        self.store.issue(LABEL, CA_PASSWORD, BUNDLE_PASSWORD, days=7)
         status, _, page = self.http("GET", "/link-setup")
         self.assertEqual(status, 200)
         self.assertIn(b'action="link-force"', page)
@@ -207,8 +207,10 @@ class IngressTest(unittest.TestCase):
             self.assertIn("no-store", headers["Cache-Control"])
             self.assertEqual(headers["Content-Type"], "application/x-pkcs12")
             self.assertRegex(headers["Content-Disposition"], r'attachment; filename="[A-Za-z0-9_-]+-[a-f0-9]{12}\.p12"')
-            _, leaf, _ = pkcs12.load_key_and_certificates(bundle, BUNDLE_PASSWORD.encode())
-            leaf.verify_directly_issued_by(ca)
+            _, leaf, chain = pkcs12.load_key_and_certificates(bundle, BUNDLE_PASSWORD.encode())
+            self.assertNotEqual(chain[0], ca)
+            leaf.verify_directly_issued_by(chain[0])
+            self.assertEqual(leaf.not_valid_after_utc, chain[0].not_valid_after_utc)
             serials.append(leaf.serial_number)
 
         self.assertNotEqual(serials[0], serials[1])
@@ -270,8 +272,7 @@ class IngressTest(unittest.TestCase):
 
     def test_delete_confirmation_password_and_inventory_only(self):
         csrf = self.initialize()
-        path = self.download_path(self.issue(csrf))
-        bundle = self.http("GET", path)[2]
+        bundle = self.store.issue(LABEL, CA_PASSWORD, BUNDLE_PASSWORD, days=7)
         _, cert, authorities = pkcs12.load_key_and_certificates(bundle, BUNDLE_PASSWORD.encode())
         serial = format(cert.serial_number, "X")
         action = f"/delete/{serial}"
@@ -309,8 +310,8 @@ class IngressTest(unittest.TestCase):
         self.assertNotEqual(path, next_path)
         self.assertEqual(self.http("GET", next_path)[2], original)
         self.assertEqual(len(self.store.status()["devices"]), 1)
-        self.assertEqual(self.form("/delete", {**fields, "confirm": "yes"})[0], 303)
-        self.assertEqual(self.http("GET", route)[0], 404)
+        self.assertEqual(self.form("/delete", {**fields, "confirm": "yes"})[0], 400)
+        self.assertEqual(self.http("GET", route)[0], 200)
 
     def test_ingress_audit_records_operations_without_raw_context(self):
         csrf = self.initialize()
@@ -378,6 +379,44 @@ class IngressTest(unittest.TestCase):
         cert.verify_directly_issued_by(authorities[0])
         self.assertEqual(len(self.store.status()["devices"]), 2)
         self.assertEqual(self.store.download(serial, CA_PASSWORD), first_bundle)
+
+    def test_dedicated_revocation_changes_only_explicitly_staged_trust(self):
+        csrf = self.initialize()
+        core = FakeCore()
+        self.server.link_setup = LinkSetup(core, self.tmp, managed_dir=self.tmp / "managed")
+        for _ in range(2):
+            self.assertEqual(self.issue(csrf)[0], 200)
+        first, second = self.store.trust_snapshot(CA_PASSWORD)["devices"]
+        cert_a, cert_b = (x509.load_pem_x509_certificate(x["issuer_ca"].encode()) for x in (first, second))
+        self.assertNotEqual(cert_a.subject, cert_b.subject)
+        self.assertEqual(self.http("GET", "/trust-setup", headers=NON_ADMIN)[0], 403)
+        self.assertIn(b"Stage trust bundle", self.http("GET", "/trust-setup")[2])
+        settings = {"csrf": csrf, "ca_password": CA_PASSWORD, "legacy": "keep", "confirm": "yes"}
+        self.assertEqual(self.form("/trust-start", {**settings, "phrase": ""}, admin=ADMIN_2)[0], 403)
+        self.assertEqual(self.form("/trust-start", {**settings, "ca_password": "Fake incorrect phrase!", "phrase": ""})[0], 409)
+        self.assertEqual(self.form("/trust-start", {**settings, "phrase": ""})[0], 200)
+        original = Path(core.state["pending"]["ssl_peer_certificate"])
+        self.assertIn(first["issuer_ca"].encode(), original.read_bytes())
+        self.assertIn(second["issuer_ca"].encode(), original.read_bytes())
+        self.assertEqual(self.form("/trust-keep", settings)[0], 409)
+        core.boot()
+        self.assertIn(b"Keep trust bundle", self.http("GET", "/trust-setup")[2])
+        self.assertEqual(self.form("/trust-keep", settings)[0], 200)
+        action = {"csrf": csrf, "serial": first["serial"], "ca_password": CA_PASSWORD, "confirm": "yes"}
+        self.assertEqual(self.form("/revoke", action, admin=ADMIN_2)[0], 403)
+        self.assertEqual(self.form("/revoke", action)[0], 200)
+        self.assertEqual(core.state["stable"]["ssl_peer_certificate"], str(original))
+        self.assertIsNone(core.state["pending"])
+        self.assertEqual(self.form("/trust-start", {**settings, "phrase": ""})[0], 200)
+        replacement = Path(core.state["pending"]["ssl_peer_certificate"])
+        self.assertNotEqual(replacement, original)
+        self.assertNotIn(first["issuer_ca"].encode(), replacement.read_bytes())
+        self.assertIn(second["issuer_ca"].encode(), replacement.read_bytes())
+        self.assertIn(first["issuer_ca"].encode(), original.read_bytes())
+        core.boot()
+        self.assertIn(b"Keep trust bundle", self.http("GET", "/trust-setup")[2])
+        self.assertEqual(self.form("/trust-keep", settings)[0], 200)
+        self.assertEqual(core.state["stable"]["ssl_peer_certificate"], str(replacement))
 
     def test_backup_export_and_upload_are_protected(self):
         csrf = self.initialize()
@@ -485,3 +524,11 @@ class ExpiryTest(unittest.TestCase):
             self.assertRegex(path.read_text(), r"^[a-f0-9]{64}$")
             alerts.check_expiry({"ca": None, "devices": []}, path, messages.append, now=now)
             self.assertEqual(messages[-1], "")
+
+
+class TrustConfirmationCopyTests(unittest.TestCase):
+    def test_additive_trial_does_not_claim_a_certificate_was_removed(self):
+        html = web._trust_html("synthetic-csrf", {True: "trial", False: "busy"})
+        self.assertIn("Keep the shared CA during migration", html)
+        self.assertIn("fresh connections allow the certificates they should", html)
+        self.assertNotIn("the removed certificate is rejected", html)

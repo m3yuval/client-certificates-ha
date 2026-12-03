@@ -316,6 +316,148 @@ class PkiTests(unittest.TestCase):
             self.store.rotate(serial, CA, DEVICE)
         self.assertEqual(self.store.path.read_bytes(), before)
 
+    def test_dedicated_issuer_signs_one_leaf_and_never_saves_issuer_key(self):
+        legacy_pem = self.store.ca_pem()
+        generate = pki.ec.generate_private_key
+        generated = []
+
+        def capture_key(curve):
+            key = generate(curve)
+            generated.append(key)
+            return key
+
+        with patch.object(pki.ec, "generate_private_key", side_effect=capture_key):
+            first = self.store.issue("Fixture", CA, DEVICE, days=40, retain=True, dedicated=True)
+            second = self.store.issue("Fixture", CA, DEVICE, days=41, dedicated=True)
+
+        rows = self.store.status()["devices"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(generated), 4)  # distinct issuer and client key per issuance
+        content = pki._open(self.store.export_backup(), CA.encode())
+        for index, (blob, row) in enumerate(zip((first, second), rows)):
+            issuer_key, leaf_key = generated[index*2:index*2+2]
+            restored_key, leaf, (issuer,) = pkcs12.load_key_and_certificates(blob, DEVICE.encode())
+            leaf.verify_directly_issued_by(issuer)
+            issuer.verify_directly_issued_by(issuer)
+            self.assertEqual(restored_key.public_key().public_numbers(), leaf_key.public_key().public_numbers())
+            self.assertEqual(issuer.public_key().public_numbers(), issuer_key.public_key().public_numbers())
+            self.assertNotEqual(leaf.public_key().public_numbers(), issuer.public_key().public_numbers())
+            self.assertEqual(issuer.not_valid_before_utc, leaf.not_valid_before_utc)
+            self.assertEqual(issuer.not_valid_after_utc, leaf.not_valid_after_utc)
+            self.assertEqual(row["expires"], leaf.not_valid_after_utc.isoformat())
+            self.assertEqual(issuer.public_bytes(serialization.Encoding.PEM), row["issuer_ca"].encode())
+            self.assertNotEqual(row["issuer_ca"].encode(), legacy_pem)
+            issuer_secret = issuer_key.private_bytes(serialization.Encoding.PEM,
+                                                     serialization.PrivateFormat.PKCS8,
+                                                     serialization.NoEncryption()).decode()
+            self.assertNotIn(json.dumps(issuer_secret), json.dumps(content))
+            self.assertNotIn(json.dumps(issuer_secret).encode(), self.store.path.read_bytes())
+            self.assertNotEqual(issuer_secret, content["key"])
+        self.assertNotEqual(rows[0]["issuer_ca"], rows[1]["issuer_ca"])
+        issuers = [x509.load_pem_x509_certificate(row["issuer_ca"].encode()) for row in rows]
+        self.assertNotEqual(issuers[0].subject, issuers[1].subject)
+        self.assertEqual(self.store.trust_snapshot(CA),
+                         {**self.store.status(), "legacy_ca_pem": legacy_pem.decode()})
+
+    def test_dedicated_revocation_is_idempotent_and_rotation_does_not_revive_old_issuer(self):
+        saved = self.store.issue("Fixture", CA, DEVICE, dedicated=True, retain=True)
+        old, = self.store.status()["devices"]
+        serial = old["serial"]
+        before = self.store.path.read_bytes()
+        for operation in (lambda: self.store.request_revocation(serial, "incorrect-password"),
+                          lambda: self.store.delete(serial, CA)):
+            with self.assertRaises(ValueError):
+                operation()
+            self.assertEqual(self.store.path.read_bytes(), before)
+
+        self.store.request_revocation(serial, CA)
+        marked = self.store.path.read_bytes()
+        self.assertNotEqual(marked, before)
+        self.store.request_revocation(serial, CA)
+        self.assertEqual(self.store.path.read_bytes(), marked)
+        with self.assertRaises(ValueError):
+            self.store.delete(serial, CA)
+        self.assertEqual(self.store.path.read_bytes(), marked)
+
+        replacement = self.store.rotate(serial, CA, DEVICE, days=10)
+        old_row, new_row = self.store.trust_snapshot(CA)["devices"]
+        self.assertEqual(old_row, {**old, "revocation_requested": True})
+        self.assertNotIn("revocation_requested", new_row)
+        self.assertEqual(old["label"], new_row["label"])
+        self.assertNotEqual(old["issuer_ca"], new_row["issuer_ca"])
+        _, fresh_leaf, (fresh_issuer,) = pkcs12.load_key_and_certificates(replacement, DEVICE.encode())
+        fresh_leaf.verify_directly_issued_by(fresh_issuer)
+        self.assertEqual(fresh_issuer.public_bytes(serialization.Encoding.PEM).decode(), new_row["issuer_ca"])
+        self.assertEqual(self.store.download(serial, CA), saved)
+        restored = pki.Store(self.directory / "restored-dedicated")
+        restored.restore_backup(self.store.export_backup(), CA)
+        self.assertEqual(restored.trust_snapshot(CA), self.store.trust_snapshot(CA))
+        self.assertEqual(restored.download(serial, CA), saved)
+
+    def test_legacy_revocation_refused_but_can_rotate_to_dedicated(self):
+        self.store.issue("Legacy", CA, DEVICE)
+        serial = self.store.status()["devices"][0]["serial"]
+        before = self.store.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "shared CA"):
+            self.store.request_revocation(serial, CA)
+        with self.assertRaises(ValueError):
+            self.store.rotate(serial, CA, DEVICE, dedicated="yes")
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.store.rotate(serial, CA, DEVICE, dedicated=True)
+        legacy, dedicated = self.store.trust_snapshot(CA)["devices"]
+        self.assertNotIn("issuer_ca", legacy)
+        self.assertIn("issuer_ca", dedicated)
+
+    def test_dedicated_issuance_and_restore_are_independent_of_legacy_expiry(self):
+        shared_expiry = NOW + timedelta(days=3650)
+        self.clock.return_value = shared_expiry - timedelta(days=1)
+        self.store.issue("Still-valid legacy", CA, DEVICE, days=1)
+        crossing = self.store.issue("Dedicated across legacy expiry", CA, DEVICE, days=2,
+                                    dedicated=True, retain=True)
+        _, leaf, (issuer,) = pkcs12.load_key_and_certificates(crossing, DEVICE.encode())
+        self.assertEqual(issuer.not_valid_after_utc, shared_expiry + timedelta(days=1))
+        self.assertEqual(issuer.not_valid_after_utc, leaf.not_valid_after_utc)
+
+        self.clock.return_value = shared_expiry
+        legacy, old_dedicated = self.store.trust_snapshot(CA)["devices"]
+        with self.assertRaisesRegex(ValueError, "shared CA"):
+            self.store.issue("Rejected legacy", CA, DEVICE)
+        with self.assertRaisesRegex(ValueError, "shared CA"):
+            self.store.rotate(legacy["serial"], CA, DEVICE)
+        self.store.rotate(old_dedicated["serial"], CA, DEVICE, days=2)
+        self.store.issue("Dedicated after legacy expiry", CA, DEVICE, days=10, dedicated=True)
+        restored = pki.Store(self.directory / "past-legacy-expiry")
+        restored.restore_backup(self.store.export_backup(), CA)
+        self.assertEqual(restored.trust_snapshot(CA), self.store.trust_snapshot(CA))
+        self.assertEqual(restored.download(old_dedicated["serial"], CA), crossing)
+
+    def test_auth_trust_snapshot_rejects_locked_index_and_unsafe_issuer_metadata(self):
+        self.store.issue("Fixture", CA, DEVICE, dedicated=True)
+        self.store.issue("Another fixture", CA, DEVICE, dedicated=True)
+        content = pki._open(self.store.export_backup(), CA.encode())
+        first, second = content["devices"]
+        for revision in (
+            [{**first, "issuer_ca": first["issuer_ca"] + content["key"]}, second],
+            [{**first, "issuer_ca": content["cert"]}, second],
+            [first, {**second, "expires": first["expires"], "issuer_ca": first["issuer_ca"]}],
+            [{**first, "revocation_requested": "yes"}, second],
+            [{**first, "expires": (NOW + timedelta(days=1)).isoformat()}, second],
+            [{k: v for k, v in dict(first, revocation_requested=True).items() if k != "issuer_ca"}, second],
+        ):
+            with self.subTest(revision_count=len(revision)):
+                invalid = pki._seal({**content, "devices": revision}, CA.encode())
+                blank = pki.Store(self.directory / "bad-restore")
+                with self.assertRaises(ValueError):
+                    blank.restore_backup(invalid, CA)
+                self.assertFalse(blank.path.exists())
+        data = json.loads(self.store.path.read_bytes())
+        data["devices"][0]["revocation_requested"] = True
+        self.store.path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Stored index does not match"):
+            self.store.trust_snapshot(CA)
+        with self.assertRaisesRegex(ValueError, "Stored index does not match"):
+            self.store.request_revocation(first["serial"], CA)
+
     def test_backup_restore_and_tamper(self):
         self.store.issue("Fixture Label", CA, DEVICE)
         blob = self.store.export_backup()

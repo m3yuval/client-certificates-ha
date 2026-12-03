@@ -37,7 +37,7 @@ class LayoutTests(unittest.TestCase):
             self.assertIn('<time', expanded)
             self.assertIn('>Rotate</a>', expanded)
         self.assertIn(f'<time datetime="{self.expires}" title="{self.expires}">2099-12-31</time>', html)
-        self.assertIn(f'<p class="metadata">Earlier issuance<br>Serial <code>{serial}</code>', html)
+        self.assertIn(f'<p class="metadata">Earlier issuance · Shared CA<br>Serial <code>{serial}</code>', html)
         self.assertIn(f'class="action primary" href="rotate/{serial}"', html)
         self.assertIn(f'href="rename/{serial}"', html)
         self.assertIn(f'href="download-again/{serial}"', html)

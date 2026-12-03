@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Generate a dedicated CA per new client certificate, with matching expiry.
+- Stage, verify and apply versioned public trust bundles for Home Assistant.
+- Prepare per-certificate revocation without changing effective trust until the updated bundle is applied.
+- Keep the previous shared CA during migration; retire it after replacement clients are verified.
+
 ## 0.1.10
 
 - Fold the certificate inventory into compact rows with name and expiry status visible. Open one row for its details and actions.

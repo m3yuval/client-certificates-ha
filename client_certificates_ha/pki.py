@@ -1,12 +1,14 @@
-"""Local, single-CA store. The locked index is public metadata (not encrypted).
+"""Local client certificate store. The locked index is public metadata.
 
 An authenticated, encrypted snapshot contains the CA signing key, certificate and
 device inventory. The original CA passphrase unlocks it; no separate backup
 password, escrow, or recovery path exists. By default no device key is retained.
 Opt-in PKCS#12 copies are included in the encrypted snapshot (including exports)
 and still require their original separate bundle passphrase to open. Deleting an
-index entry also removes its retained copy, but does not revoke the certificate
-or remove previously exported copies.
+legacy index entry also removes its retained copy, but does not revoke it or
+remove exports. A dedicated issuer signs exactly one client certificate; its
+signing key is never stored. Its public CA and any revocation request remain in
+the inventory so trust policy changes can be applied and verified separately.
 The store expects an application-owned Linux directory, not a network share.
 """
 import base64
@@ -113,6 +115,11 @@ def _name(label):
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
 
 
+def _device_ca_name(public_key):
+    fingerprint = x509.SubjectKeyIdentifier.from_public_key(public_key).digest.hex().upper()
+    return _name(f"HACert Device CA {fingerprint}")
+
+
 def _builder(subject, issuer, pub, issuer_pub, start, end, *, ca):
     return (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
             .public_key(pub).serial_number(x509.random_serial_number())
@@ -123,44 +130,79 @@ def _builder(subject, issuer, pub, issuer_pub, start, end, *, ca):
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_pub), False))
 
 
-def _validate(content, *, require_current=True):
-    """Accept only our single-key, self-signed P-256 client-CA snapshot format."""
+def _validated_ca(cert):
+    pub = cert.public_key()
+    if not (isinstance(pub, ec.EllipticCurvePublicKey) and isinstance(pub.curve, ec.SECP256R1)
+            and isinstance(cert.signature_hash_algorithm, hashes.SHA256)
+            and cert.issuer == cert.subject
+            and cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+                == x509.BasicConstraints(ca=True, path_length=0)
+            and cert.extensions.get_extension_for_class(x509.KeyUsage).value == _usage(True)):
+        raise ValueError
+    cert.verify_directly_issued_by(cert)
+    return pub
+
+
+def _validated_issuer(pem, expiry, primary):
+    if not isinstance(pem, str) or not 0 < len(pem) <= 4096:
+        raise ValueError
+    raw = pem.encode("ascii")
+    issuer = x509.load_pem_x509_certificate(raw)
+    pub = _validated_ca(issuer)
+    if (issuer.public_bytes(ser.Encoding.PEM) != raw
+            or issuer.subject != _device_ca_name(pub)
+            or issuer.subject == primary.subject
+            or pub.public_numbers() == primary.public_key().public_numbers()
+            or issuer.not_valid_after_utc != expiry
+            or not issuer.not_valid_before_utc < expiry
+            or expiry - issuer.not_valid_before_utc > timedelta(days=365, minutes=5)):
+        raise ValueError
+    return issuer
+
+
+def _validate(content):
+    """Validate the master key, inventory and any public per-device issuers."""
     try:
         fields = {"cert", "key", "devices"}
         if set(content) not in (fields, fields | {"bundles"}):
             raise ValueError
         cert = x509.load_pem_x509_certificate(content["cert"].encode("ascii"))
         key = ser.load_pem_private_key(content["key"].encode("ascii"), None)
-        pub = cert.public_key()
+        pub = _validated_ca(cert)
         if not (isinstance(key, ec.EllipticCurvePrivateKey)
                 and isinstance(key.curve, ec.SECP256R1)
-                and isinstance(pub, ec.EllipticCurvePublicKey)
-                and pub.public_numbers() == key.public_key().public_numbers()
-                and isinstance(cert.signature_hash_algorithm, hashes.SHA256)
-                and cert.issuer == cert.subject
-                and cert.extensions.get_extension_for_class(x509.BasicConstraints).value
-                    == x509.BasicConstraints(ca=True, path_length=0)
-                and cert.extensions.get_extension_for_class(x509.KeyUsage).value == _usage(True)):
+                and pub.public_numbers() == key.public_key().public_numbers()):
             raise ValueError
-        cert.verify_directly_issued_by(cert)
-        if require_current and not cert.not_valid_before_utc <= _now() < cert.not_valid_after_utc:
-            raise ValueError
-        serials = set()
+        serials = {format(cert.serial_number, "X")}
+        issuer_subjects = set()
         retained = set()
         if not isinstance(content["devices"], list):
             raise ValueError
         for record in content["devices"]:
             fields = {"label", "serial", "expires"}
-            if set(record) not in (fields, fields | {"retained"}):
+            if not isinstance(record, dict) or not fields <= record.keys() <= fields | {
+                "retained", "issuer_ca", "revocation_requested"
+            }:
                 raise ValueError
             _label(record["label"])
             serial = _serial(record["serial"])
             if serial in serials:
                 raise ValueError
             end = datetime.fromisoformat(record["expires"])
-            if not cert.not_valid_before_utc < end <= cert.not_valid_after_utc:
-                raise ValueError
             serials.add(serial)
+            if "issuer_ca" in record:
+                issuer = _validated_issuer(record["issuer_ca"], end, cert)
+                issuer_serial = format(issuer.serial_number, "X")
+                if issuer.subject in issuer_subjects or issuer_serial in serials:
+                    raise ValueError
+                issuer_subjects.add(issuer.subject)
+                serials.add(issuer_serial)
+            elif not cert.not_valid_before_utc < end <= cert.not_valid_after_utc:
+                raise ValueError
+            if "revocation_requested" in record and (
+                "issuer_ca" not in record or type(record["revocation_requested"]) is not bool
+            ):
+                raise ValueError
             if "retained" in record:
                 if record["retained"] is not True:
                     raise ValueError
@@ -198,10 +240,10 @@ class Store:
         except FileNotFoundError:
             raise ValueError("No CA configured.") from None
 
-    def _unlock(self, password, *, require_current=True):
+    def _unlock(self, password):
         state = self._read()
         content = _open(base64.b64decode(state["backup"], validate=True), password)
-        ca, key = _validate(content, require_current=require_current)
+        ca, key = _validate(content)
         if (content["cert"], content["devices"]) != (state["cert"], state["devices"]):
             raise ValueError("Stored index does not match encrypted CA snapshot.")
         return content, ca, key
@@ -224,18 +266,29 @@ class Store:
         finally:
             Path(path).unlink(missing_ok=True)
 
+    @staticmethod
+    def _status_view(content) -> dict:
+        cert = x509.load_pem_x509_certificate(content["cert"].encode("ascii"))
+        fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
+        common_names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        name = common_names[0].value if common_names else cert.subject.rfc4514_string()
+        return {"ca": {"name": name, "expires": cert.not_valid_after_utc.isoformat(),
+                       "fingerprint": fingerprint},
+                "devices": [{"retained": False, **row} for row in content["devices"]]}
+
     def status(self) -> dict:
+        """Read inventory display metadata only, without authenticating the index."""
         with self._lock():
             if not self.path.exists():
                 return {"ca": None, "devices": []}
-            state = self._read()
-            cert = x509.load_pem_x509_certificate(state["cert"].encode("ascii"))
-            fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
-            common_names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-            name = common_names[0].value if common_names else cert.subject.rfc4514_string()
-            return {"ca": {"name": name, "expires": cert.not_valid_after_utc.isoformat(),
-                           "fingerprint": fingerprint},
-                    "devices": [{"retained": False, **row} for row in state["devices"]]}
+            return self._status_view(self._read())
+
+    def trust_snapshot(self, ca_password: str) -> dict:
+        """Read authenticated public metadata for an explicit trust-policy update."""
+        pw = _password(ca_password)
+        with self._lock():
+            content, _, _ = self._unlock(pw)
+            return {**self._status_view(content), "legacy_ca_pem": content["cert"]}
 
     def initialize(self, password: str) -> None:
         pw = _password(password)
@@ -258,17 +311,18 @@ class Store:
             return self._read()["cert"].encode("ascii")
 
     def issue(self, label: str, ca_password: str, bundle_password: str, days: int = 365,
-              *, retain: bool = False) -> bytes:
-        return self._issue(_label(label), ca_password, bundle_password, days, retain=retain)
+              *, retain: bool = False, dedicated: bool = False) -> bytes:
+        return self._issue(_label(label), ca_password, bundle_password, days,
+                           retain=retain, dedicated=dedicated)
 
     def rotate(self, serial: str, ca_password: str, bundle_password: str,
-               *, days: int = 365, retain: bool = False) -> bytes:
+               *, days: int = 365, retain: bool = False, dedicated: bool = False) -> bytes:
         """Issue a fresh key and certificate with the current label of a record."""
-        return self._issue(None, ca_password, bundle_password, days,
-                           retain=retain, source_serial=_serial(serial))
+        return self._issue(None, ca_password, bundle_password, days, retain=retain,
+                           dedicated=dedicated, source_serial=_serial(serial))
 
     def _issue(self, label: str | None, ca_password: str, bundle_password: str, days: int,
-               *, retain: bool, source_serial: str | None = None) -> bytes:
+               *, retain: bool, dedicated: bool, source_serial: str | None = None) -> bytes:
         pw, bundle_pw = _password(ca_password), _password(bundle_password)
         if pw == bundle_pw:
             raise ValueError("Use a different passphrase for the device bundle.")
@@ -276,28 +330,62 @@ class Store:
             raise ValueError("Validity must be between 1 and 365 days.")
         if type(retain) is not bool:
             raise ValueError("Invalid retention choice.")
+        if type(dedicated) is not bool:
+            raise ValueError("Invalid dedicated issuer choice.")
         with self._lock():
+            # Dedicated signing is independent of the shared CA's lifetime.
+            # Its encrypted snapshot still authenticates inventory edits.
             content, ca, key = self._unlock(pw)
             if source_serial is not None:
-                label = self._record(content, source_serial)["label"]
+                source = self._record(content, source_serial)
+                label = source["label"]
+                dedicated = dedicated or "issuer_ca" in source
             assert label is not None
             if retain and len(content.get("bundles", {})) >= MAX_RETAINED_BUNDLES:
                 raise ValueError("Retained bundle storage is full.")
             now = _now()
             end = now + timedelta(days=days)
-            if end > ca.not_valid_after_utc:
-                raise ValueError("Requested certificate would outlive the CA.")
+            start = now - timedelta(minutes=5)
+            if not dedicated:
+                if not ca.not_valid_before_utc <= now < ca.not_valid_after_utc:
+                    raise ValueError("The shared CA is not currently valid.")
+                if end > ca.not_valid_after_utc:
+                    raise ValueError("Requested certificate would outlive the CA.")
+                start = max(ca.not_valid_before_utc, start)
+            serials = {format(ca.serial_number, "X")}
+            issuer_subjects = {ca.subject}
+            for existing in content["devices"]:
+                serials.add(existing["serial"])
+                if "issuer_ca" in existing:
+                    issuer = x509.load_pem_x509_certificate(existing["issuer_ca"].encode("ascii"))
+                    serials.add(format(issuer.serial_number, "X"))
+                    issuer_subjects.add(issuer.subject)
+            if dedicated:
+                # This key only exists in memory for one sign operation on a leaf.
+                # PKCS#12 below contains the leaf key and the issuer certificate.
+                key = ec.generate_private_key(ec.SECP256R1())
+                issuer_public_key = key.public_key()
+                issuer_name = _device_ca_name(issuer_public_key)
+                ca = _builder(issuer_name, issuer_name, issuer_public_key, issuer_public_key,
+                              start, end, ca=True).sign(key, hashes.SHA256())
+                issuer_serial = format(ca.serial_number, "X")
+                if issuer_name in issuer_subjects or issuer_serial in serials:
+                    raise ValueError("Issuer collision. Please retry.")
+                serials.add(issuer_serial)
             device = ec.generate_private_key(ec.SECP256R1())
             leaf = (_builder(_name(label), ca.subject, device.public_key(), key.public_key(),
-                             max(ca.not_valid_before_utc, now-timedelta(minutes=5)), end, ca=False)
+                             start, end, ca=False)
                     .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False)
                     .sign(key, hashes.SHA256()))
+            del key
             serial = format(leaf.serial_number, "X")
-            if serial == format(ca.serial_number, "X") or any(r["serial"] == serial for r in content["devices"]):
+            if serial in serials:
                 raise ValueError("Serial collision. Please retry.")
             bundle = pkcs12.serialize_key_and_certificates(
                 label.encode("utf-8"), device, leaf, [ca], ser.BestAvailableEncryption(bundle_pw))
             record = {"label": label, "serial": serial, "expires": end.isoformat()}
+            if dedicated:
+                record["issuer_ca"] = ca.public_bytes(ser.Encoding.PEM).decode("ascii")
             if retain:
                 if len(bundle) > MAX_BUNDLE_BYTES:
                     raise ValueError("Bundle exceeds retained storage limit.")
@@ -318,7 +406,7 @@ class Store:
         """Change the inventory label without changing signed or retained material."""
         serial, label, pw = _serial(serial), _label(label), _password(ca_password)
         with self._lock():
-            content, _, _ = self._unlock(pw, require_current=False)
+            content, _, _ = self._unlock(pw)
             record = self._record(content, serial)
             if record["label"] != label:
                 record["label"] = label
@@ -328,21 +416,35 @@ class Store:
         """Return the unchanged, still password-encrypted PKCS#12 for an opt-in entry."""
         serial, pw = _serial(serial), _password(ca_password)
         with self._lock():
-            content, _, _ = self._unlock(pw, require_current=False)
+            content, _, _ = self._unlock(pw)
             encoded = content.get("bundles", {}).get(serial)
             if encoded is None:
                 raise ValueError("No retained bundle for that serial.")
             return _decode_bundle(encoded)
+
+    def request_revocation(self, serial: str, ca_password: str) -> None:
+        """Record intent only; a verifier must separately remove the per-device CA."""
+        serial, pw = _serial(serial), _password(ca_password)
+        with self._lock():
+            content, _, _ = self._unlock(pw)
+            record = self._record(content, serial)
+            if "issuer_ca" not in record:
+                raise ValueError("A certificate signed by the shared CA cannot be revoked individually.")
+            if not record.get("revocation_requested", False):
+                record["revocation_requested"] = True
+                self._write(content, _seal(content, pw))
 
     def delete(self, serial: str, ca_password: str) -> None:
         """Forget one inventory entry and its saved bundle without revoking the certificate."""
         serial, pw = _serial(serial), _password(ca_password)
         with self._lock():
             # An expired CA cannot sign again, but remains usable for inventory cleanup.
-            content, _, _ = self._unlock(pw, require_current=False)
+            content, _, _ = self._unlock(pw)
             devices = content["devices"]
             for index, record in enumerate(devices):
                 if record["serial"] == serial:
+                    if "issuer_ca" in record:
+                        raise ValueError("Dedicated certificate records cannot be deleted; use revocation to remove trust.")
                     del devices[index]
                     if record.get("retained"):
                         del content["bundles"][serial]
@@ -362,5 +464,10 @@ class Store:
             if self.path.exists():
                 raise ValueError("Restore is allowed only into an empty store.")
             content = _open(data, pw)
-            _validate(content)
+            shared, _ = _validate(content)
+            # Keep the legacy-only restore check, but don't prevent recovery
+            # of independently valid dedicated credentials after shared expiry.
+            if (not shared.not_valid_before_utc <= _now() < shared.not_valid_after_utc
+                    and not any("issuer_ca" in row for row in content["devices"])):
+                raise ValueError("Invalid CA, key, certificate dates, or device inventory.")
             self._write(content, data)

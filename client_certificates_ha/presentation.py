@@ -152,6 +152,16 @@ def _certificate(device: dict, now: datetime, generation: str) -> str:
         if device.get("retained")
         else '<span class="action secondary-disabled">No saved bundle</span>'
     )
+    managed = bool(device.get("issuer_ca"))
+    if not managed:
+        remove = f'<a class="action danger" href="delete/{serial}">{_icon("delete")}Delete record</a>'
+        kind = "Shared CA"
+    elif device.get("revocation_requested"):
+        remove = '<span class="action secondary-disabled">Revocation requested</span>'
+        kind = "Dedicated CA · check applied trust"
+    else:
+        remove = f'<a class="action danger" href="revoke/{serial}">{_icon("delete")}Prepare revocation</a>'
+        kind = "Dedicated CA"
     return f"""
 <li class="cert-card">
 <details class="cert-fold" name="client-certificates">
@@ -162,9 +172,9 @@ def _certificate(device: dict, now: datetime, generation: str) -> str:
     <a class="action primary" href="rotate/{serial}">{_icon("rotate")}Rotate</a>
     <a class="action" href="rename/{serial}">{_icon("rename")}Rename</a>
     {saved}
-    <a class="action danger" href="delete/{serial}">{_icon("delete")}Delete record</a>
+    {remove}
   </div>
-  <p class="metadata">{generation}<br>Serial <code>{serial}</code></p>
+  <p class="metadata">{generation} · {kind}<br>Serial <code>{serial}</code></p>
   </div>
 </details>
 </li>"""
@@ -200,12 +210,13 @@ def _ca_card(ca: dict, now: datetime, hidden: str) -> str:
 <p class="caption">Expires <time datetime="{escape(ca["expires"], quote=True)}">{date}</time> (UTC)</p>
 </div>
 <div class="ca-actions">
-<a class="action" href="link-setup">Set up Home Assistant Link</a>
+<a class="action" href="trust-setup">Manage certificate trust</a>
 </div>
 <details class="ca-details">
 <summary>CA details &amp; backup</summary>
 <p class="metadata">SHA-256 fingerprint <code>{escape(ca["fingerprint"])}</code></p>
 <div class="ca-actions">
+<a class="action" href="link-setup">Shared CA setup</a>
 <a class="action" href="ca.pem">Download public CA (PEM)</a>
 <form method="post" action="backup">{hidden}<button type="submit">Prepare encrypted CA backup</button></form>
 </div>

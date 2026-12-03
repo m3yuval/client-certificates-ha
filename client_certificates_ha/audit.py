@@ -12,6 +12,7 @@ ACTIONS = frozenset({
     "view_rename", "view_delete", "view_saved_bundle", "fetch_download",
     "initialize", "issue", "rotate", "rename", "backup", "restore", "delete",
     "download_again", "link_start", "link_force", "link_keep", "link_revert",
+    "view_trust_setup", "view_revoke", "revoke", "trust_start", "trust_keep", "trust_revert",
     "unknown",
 })
 OUTCOMES = frozenset({
