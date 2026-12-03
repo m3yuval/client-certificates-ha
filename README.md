@@ -1,34 +1,26 @@
 # Client Certificates for Home Assistant
 
-Home Assistant OS app proof of concept for issuing and tracking per-device TLS client certificates for Home Assistant Link. This is a certificate manager, not a proxy. Its optional setup trial configures Link client authentication without changing DNS, the server certificate, or the mobile app.
+Issue, rotate, and track per-device TLS client certificates for Home Assistant Link.
 
-## Install on a staging Home Assistant OS instance
+## Install
 
-1. Verify the instance runs Core 2026.12 or newer and Supervisor 2026.11.0 or newer.
-2. In **Settings → Apps → Install app → ⋮ → Repositories**, add the URL of this repository and install **Client Certificates**. Alternatively, copy the `client_certificates_ha/` source directory into the Supervisor's [local apps folder](https://contributors.home-assistant.io/apps/first-app/#1-get-access-to-the-local-apps-folder) and install it under **Local apps**. Never copy a data or credential directory. Start the app and open its Web UI as an administrator over HTTPS, for example via Link before enforcing client certificates. Do not submit signing passphrases over plain HTTP. The app does not publish a port.
-3. Create a dedicated signing CA with a unique strong passphrase. Create an encrypted recovery export before relying on the CA. Store the CA passphrase separately; it is required to restore the export. Refresh the export after issuance or renewal if you want the latest inventory available after recovery. Never use your CA key for the Home Assistant server certificate.
-4. Issue a certificate for a device (for example, `Test phone`). Download the protected PKCS#12 file (`.p12`) while signed in as the same administrator, transfer it securely to the device, and install it as a [VPN & app user certificate on Android](https://companion.home-assistant.io/docs/getting_started/#tls-client-authentication). Delete temporary copies after testing. Keep the bundle and its password out of chat, tickets, and source control.
-5. Enable Link remote access if needed. Open the app from a confirmed local administrator session, select **Set up Home Assistant Link**, and start the trial. The app copies only the public CA to the shared SSL folder and calls the Core HTTP configuration API, which restarts Core. No change is made just by installing the app, generating a CA, or opening the setup screen.
-6. Once Core is back, verify local administrator access. With Wi-Fi off, verify a fresh Companion dashboard connection to the Link URL and a background sensor update. Using the same Link URL on a separate device without a client certificate, verify it fails before login. Then return to the app as the same administrator and select **Keep Link enforcement**. If anything fails, select **Revert trial now** from the local session or let Core roll back the unconfirmed trial after about five minutes.
+**Requires:** Home Assistant OS, Core 2026.12+, and Supervisor 2026.11.0+.
 
-The app does not overwrite a different configured CA or a different pending HTTP change. When Core terminates HTTPS directly, the app offers a separate **Force** trial: it requires a client certificate on both local Core HTTPS and Link. Install a certificate on your local admin browser, verify an independent recovery route (such as a working host console), and assess any local integrations or reverse proxies that connect directly to Core before attempting it. The Force action still stages a trial and leaves rollback enabled. Never confirm unless all connections you need still work. Keep the public CA file while Core is configured to use it; uninstalling the app does not undo a confirmed Core setting. To turn off enforcement after keeping the trial, use the native HTTP server settings from a local admin session. Link enforcement does not cover other routes such as third-party tunnels and does not replace normal login.
+In **Settings → Apps → Install app → ⋮ → Repositories**, add `https://github.com/m3yuval/client-certificates-ha`. Install and start **Client Certificates**, then open its Web UI as an administrator over HTTPS.
 
-## Renewal, expiration, and recovery
+## Set up
 
-**Keep an encrypted copy** is selected by default for new issuances. Clear it before issuing if you do not want the app to retain the bundle. Saved copies are encrypted with the CA passphrase as part of the app's recovery snapshot, in addition to the bundle's own password protection. Encrypted recovery exports include these retained copies. Retrieve a saved bundle as an administrator with the original CA passphrase; you still need its original, separate bundle passphrase to install it. Bundles issued without this option cannot be recovered: issue a replacement instead.
+1. **Create a CA.** Export an encrypted backup and store the CA passphrase separately.
+2. **Issue one certificate per device.** Choose **Prepare secure download → Save client certificate**. Import the password-protected `.p12` as a **VPN & app user certificate** on Android, or in the iOS Companion app when prompted.
+3. **Test enforcement.** From a verified local admin session, select **Set up Home Assistant Link** and start the trial. Core restarts. Check that local access still works, a certified client connects to Link on cellular, and a separate client without a certificate is rejected. Only then select **Keep certificate enforcement**. Unconfirmed trials roll back after about five minutes.
 
-For a client bundle, choose **Prepare secure download** and then **Save client certificate**. The authenticated page retrieves the bundle and saves a temporary browser-local copy without asking Android’s system download manager to reconnect to Home Assistant. If that fails, open Home Assistant directly in Chrome, sign in as an administrator, and use **Download again** on the existing record if an encrypted copy was retained, then select the browser fallback. Do not transfer an Ingress URL, bookmark a download link, or open it as a public link.
+**Force also affects local Core HTTPS.** Use it only with a certified local admin client and an independent recovery path. Link enforcement does not protect other routes or replace normal login.
 
-Daily critical reminders in Home Assistant are on by default (`daily_expiry_alerts: true`). Each client certificate gets a reminder from 60 days before expiry, refreshed every 24 hours until you delete its inventory record, including after expiry. A dismissed reminder returns when the next 24-hour interval is due. Deleting the record also removes its active reminder. Existing records already in the window are checked at app startup. This is an in-app persistent notification marked “Critical,” not a mobile critical push. Reminders show a serial suffix and expiry, not device names or credentials. The separate count-only summary remains available with `notifications: true` (off by default).
+## Manage certificates
 
-Select **Rotate** on a certificate card to issue a new key and certificate using the same display name and CA. Install and test the replacement before removing the old credential. **Rename** changes only the name shown in the app; it does not change the signed certificate or its original bundle. A subsequent rotation uses the current display name. Issuance is not remote deployment; renewals do not automatically update a phone. Deleting an issuance record removes it and any saved bundle from the dashboard and future expiry alerts and backups, not from already downloaded backups. It requires the CA passphrase and confirmation. Removing an old credential from a phone or deleting an inventory record does not revoke a certificate elsewhere. Link performs the TLS enforcement. There is no single-device revocation or active-session termination in this app.
+- **Rotate:** Issue a new key and certificate under the same name. Install and test it first.
+- **Rename:** Change the display label only.
+- **Download again:** Available if an encrypted copy was retained.
+- **Expiry alerts:** Daily in Home Assistant from 60 days before expiry until the record is deleted, including after expiry.
 
-Restore the encrypted recovery export into an empty app instance and verify that its public CA matches the original before using it. Recovery restores signing capability, inventory, and any retained encrypted bundles present when the export was created. It cannot recover a bundle that was not retained; issue a replacement instead. If the CA key is compromised, use the verified local route to replace the trust anchor and reissue all device certificates.
-
-## App logs
-
-The **Logs** tab records inventory views, certificate actions, downloads, and Link setup actions, including denied and failed requests. Authenticated actors and certificate references are pseudonymous. Passphrases, file contents, device labels, URLs, and tokens are not logged. A successful download response means the app served the file, not that the phone saved it.
-
-## Develop and test
-
-Use Python 3.11 or newer and install `client_certificates_ha/requirements.txt`. Run `python -m unittest discover -s tests -v` from this directory. No real domains, house/device inventories, current credentials, or personal data belong in fixtures, logs, source, or issues.
+**Rotate and Delete do not revoke certificates.** Never share private keys, bundles, or passphrases.
