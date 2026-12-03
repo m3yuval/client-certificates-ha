@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- Show issued certificates in responsive cards with compact expiry dates and expandable full serials.
+
 ## 0.1.2
 
 - Use an authenticated short-lived download step for Android Companion and browsers.

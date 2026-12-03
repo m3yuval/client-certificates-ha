@@ -61,15 +61,24 @@ FORM_ERRORS = {
 }
 CSS = """
 :root{color-scheme:light dark;font:16px system-ui,sans-serif}
-body{max-width:58rem;margin:2rem auto;padding:0 1rem}
+*{box-sizing:border-box}
+body{max-width:58rem;margin:clamp(.75rem,3vw,2rem) auto;padding:0 clamp(.5rem,3vw,1rem)}
 section{border:1px solid #777;border-radius:.5rem;padding:1rem;margin:1rem 0}
-form{display:grid;gap:.7rem;max-width:32rem}
+form{display:grid;grid-template-columns:minmax(0,1fr);gap:.7rem;max-width:32rem}
 label{display:grid;gap:.25rem}
-input,button{font:inherit;padding:.4rem}
+input,button{font:inherit;padding:.4rem;max-inline-size:100%;min-inline-size:0}
+button{white-space:normal;overflow-wrap:anywhere}
 button{justify-self:start}
-table{width:100%;border-collapse:collapse;text-align:left}
-th,td{padding:.5rem;border-bottom:1px solid #777}
-td,code{overflow-wrap:anywhere}
+.cert-list{list-style:none;margin:0;padding:0;display:grid;gap:.8rem;
+grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))}
+.cert-card{border:1px solid #777;border-radius:.5rem;padding:.8rem;min-width:0;overflow-wrap:anywhere}
+.cert-card h3{margin:0 0 .45rem}
+.cert-facts{display:flex;flex-wrap:wrap;gap:.35rem .85rem;margin:0 0 .55rem}
+.cert-card details{margin:.35rem 0}
+.cert-card summary{padding:.35rem 0;cursor:pointer}
+.cert-actions{display:flex;flex-wrap:wrap;gap:.35rem 1rem;align-items:center}
+.cert-actions a{display:inline-flex;min-height:2.75rem;align-items:center}
+code{overflow-wrap:anywhere}
 .status{background:#805014;color:white;padding:.75rem;border-radius:.3rem}
 """
 CSS_HASH = base64.b64encode(hashlib.sha256(CSS.encode()).digest()).decode()
@@ -532,21 +541,28 @@ def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str
     ca = snapshot["ca"]
     if ca:
         now = datetime.now(UTC)
-        rows = ["<tr><td colspan=\"7\">No client certificates yet.</td></tr>"]
-        if snapshot["devices"]:
-            rows = []
-            seen = set()
-            for device in reversed(snapshot["devices"]):
-                band = expiry_band(device["expires"], now) or "Valid"
-                label = device["label"]
-                generation = "Earlier issuance" if label in seen else "Latest issued"
-                seen.add(label)
-                values = (label, device["serial"], device["expires"], band.capitalize(), generation)
-                serial = escape(device["serial"], quote=True)
-                delete = f'<td><a href="delete/{serial}">Delete record</a></td>'
-                redownload = f'<a href="download-again/{serial}">Download again</a>' if device.get("retained") else "Not kept"
-                rows.append("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in values)
-                            + f"<td>{redownload}</td>" + delete + "</tr>")
+        cards = []
+        seen = set()
+        for device in reversed(snapshot["devices"]):
+            band = (expiry_band(device["expires"], now) or "Valid").capitalize()
+            label = device["label"]
+            generation = "Earlier issuance" if label in seen else "Latest issued"
+            seen.add(label)
+            serial = escape(device["serial"], quote=True)
+            expires = escape(device["expires"], quote=True)
+            date = datetime.fromisoformat(device["expires"]).astimezone(UTC).date().isoformat()
+            saved = (f'<a href="download-again/{serial}">Download again</a>'
+                     if device.get("retained") else "<span>No saved bundle</span>")
+            cards.append(f"""
+<li class="cert-card">
+<h3>{escape(label)}</h3>
+<p class="cert-facts"><strong>{escape(band)}</strong><span>{generation}</span></p>
+<p>Expires <time datetime="{expires}" title="{expires}">{date}</time> (UTC)</p>
+<details><summary>Certificate serial</summary><code>{serial}</code></details>
+<div class="cert-actions">{saved}<a href="delete/{serial}">Delete record</a></div>
+</li>""")
+        inventory = ('<ul class="cert-list" role="list">' + "".join(cards) + "</ul>"
+                     if cards else "<p>No client certificates yet.</p>")
         ca_state = escape((expiry_band(ca["expires"], now) or "Valid").capitalize())
         contents = f"""
 <section>
@@ -560,9 +576,7 @@ you cannot restore this backup or issue more certificates from this CA.</p>
 </section>
 <section>
 <h2>Client certificates</h2>
-<table><thead><tr><th scope="col">Device</th><th scope="col">Serial</th><th scope="col">Expires (UTC)</th>
-<th scope="col">Expiry status</th><th scope="col">Issuance</th><th scope="col">Saved bundle</th><th scope="col">Action</th></tr></thead>
-<tbody>{''.join(rows)}</tbody></table>
+{inventory}
 <p>The inventory shows issuances, not which certificate is installed or accepted by a verifier.</p>
 </section>
 <section>
