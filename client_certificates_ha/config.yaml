@@ -1,5 +1,5 @@
 name: Client Certificates
-version: "0.1.3"
+version: "0.1.4"
 slug: client_certificates_ha
 description: Issue and track device client certificates for Home Assistant Link.
 homeassistant: "2026.12.0"
@@ -15,6 +15,9 @@ ingress_panel: true
 panel_admin: true
 panel_icon: mdi:certificate
 homeassistant_api: true
+map:
+  - type: ssl
+    read_only: false
 options:
   notifications: false
 schema:

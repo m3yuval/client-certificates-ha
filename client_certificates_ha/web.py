@@ -25,6 +25,7 @@ from time import monotonic
 from urllib.parse import parse_qs
 
 from .alerts import expiry_band, run_checks
+from .link_setup import CoreHTTP, LinkSetup, LinkSetupError
 from .pki import MAX_BACKUP, Store
 
 SUPERVISOR_IP = "172.30.32.2"
@@ -50,8 +51,14 @@ POST_FIELDS = {
     "/restore": {"csrf", "ca_password", "backup"},
     "/delete": {"csrf", "ca_password", "serial", "confirm"},
     "/download-again": {"csrf", "ca_password", "serial"},
+    "/link-start": {"csrf", "confirm"},
+    "/link-keep": {"csrf", "confirm"},
+    "/link-revert": {"csrf", "confirm"},
 }
 FORM_ERRORS = {
+    "/link-start": "Could not start the Link trial.",
+    "/link-keep": "Could not confirm the Link trial.",
+    "/link-revert": "Could not revert the Link trial.",
     "/initialize": "Couldn't create the CA. Check the passphrase or whether a CA already exists.",
     "/issue": "Couldn't issue the client certificate. Check the CA passphrase, device label, and requested validity.",
     "/backup": "Couldn't export an encrypted backup. Check that the CA is initialized.",
@@ -215,9 +222,11 @@ class IngressServer(ThreadingHTTPServer):
         supported_supervisor: Callable[[], bool],
         notifications: bool = False,
         trusted_peer: str = SUPERVISOR_IP,
+        link_setup: LinkSetup | None = None,
     ):
         self.store = store
         self.notifications = notifications
+        self.link_setup = link_setup
         self.supported_supervisor = supported_supervisor
         # Constructor parameter allows loopback integration tests only. The
         # production launcher fixes the trusted peer to the Supervisor IP.
@@ -329,6 +338,8 @@ class IngressHandler(BaseHTTPRequestHandler):
         try:
             if self.path == "/":
                 self._dashboard(user_id)
+            elif self.path == "/link-setup":
+                self._link_page(user_id)
             elif self.path == "/ca.pem":
                 self._respond(200, self.server.store.ca_pem(), content_type="application/x-pem-file",
                               filename="client-ca.pem")
@@ -345,6 +356,19 @@ class IngressHandler(BaseHTTPRequestHandler):
         except OSError:
             LOG.error("Certificate store could not be read")
             self._respond(500, b"Certificate store unavailable.\n")
+
+    def _link_page(self, user_id: str, message: str = "", code: int = 200) -> None:
+        setup = self.server.link_setup
+        state = "unavailable"
+        if not message and setup is not None:
+            try:
+                pem = self.server.store.ca_pem()
+                setup.refresh_trial(user_id)
+                state = setup.status(user_id, pem)
+            except (LinkSetupError, OSError, ValueError) as exc:
+                message = str(exc) if isinstance(exc, LinkSetupError) else "Initialize a CA first, or check that it is available."
+        body = _link_html(self.server.csrf_token(user_id), state, message)
+        self._respond(code, body.encode(), content_type="text/html; charset=utf-8")
 
     def do_HEAD(self):
         if (user_id := self._authorize()) is None:
@@ -447,6 +471,8 @@ I understand this deletes only the local record and does not revoke the certific
                 self._respond(403, b"Form expired. Open Client Certificates again and retry.\n")
                 return
             self._apply(fields, user_id)
+        except LinkSetupError as error:
+            self._link_page(user_id, str(error), 409)
         except DownloadCapacity as error:
             self._form_error(user_id, str(error), 429)
         except PayloadTooLarge as error:
@@ -467,7 +493,26 @@ I understand this deletes only the local record and does not revoke the certific
 
     def _apply(self, fields: dict[str, str | bytes], user_id: str) -> None:
         store = self.server.store
-        if self.path == "/initialize":
+        if self.path in {"/link-start", "/link-keep", "/link-revert"}:
+            if (setup := self.server.link_setup) is None:
+                raise LinkSetupError("Link setup is unavailable.")
+            if fields["confirm"] != "yes":
+                raise LinkSetupError("Confirm the action before continuing.")
+            if self.path == "/link-start":
+                snapshot = store.status()
+                now = datetime.now(UTC)
+                if not snapshot["ca"] or not any(
+                    datetime.fromisoformat(row["expires"]) > now for row in snapshot["devices"]
+                ):
+                    raise LinkSetupError("Issue and install a valid device certificate before starting a trial.")
+                setup.start(user_id, store.ca_pem())
+                self._link_page(user_id, "Trial requested. Core is restarting. Reopen this screen from the local network when Core is ready.")
+            else:
+                keep = self.path == "/link-keep"
+                setup.finish(user_id, keep=keep, pem=store.ca_pem() if keep else None)
+                self._link_page(user_id, "Link certificate requirement saved." if keep else
+                                "Revert requested. Core is restarting with the previous settings.")
+        elif self.path == "/initialize":
             password = _text(fields["ca_password"])
             if password != _text(fields["confirm"]):
                 raise FormError("The CA passphrases do not match.")
@@ -532,6 +577,51 @@ Keep this page open until the file is saved.</p>
         self._respond(200, html.encode(), content_type="text/html; charset=utf-8")
 
 
+def _link_html(csrf: str, state: str, message: str = "") -> str:
+    def form(action: str, checkbox: str, button: str) -> str:
+        return (
+            f'<form method="post" action="{action}"><input type="hidden" name="csrf" '
+            f'value="{escape(csrf, quote=True)}"><label><span><input type="checkbox" '
+            f'name="confirm" value="yes" required> {checkbox}</span></label>'
+            f'<button type="submit">{button}</button></form>'
+        )
+
+    notice = f'<p class="status" role="alert">{escape(message)}</p>' if message else ""
+    instructions = {
+        "ready": "<p>This copies only the app’s public CA into the shared SSL folder and restarts Core for a trial. "
+                 "No server certificate or Cloudflare setting changes.</p>" + form(
+                     "link-start", "I have installed a device certificate and verified a separate local admin session.",
+                     "Start Link enforcement trial"),
+        "trial": "<p>Before keeping this setting, verify local admin access, then test a fresh Companion session "
+                 "and a sensor update on cellular. Using the same Link address, confirm that a separate device "
+                 "without a certificate cannot reach the login page.</p>" + form(
+                     "link-keep", "Local access works, the certified client works, and the no-certificate client was rejected.",
+                     "Keep Link enforcement") + "<hr>" + form(
+                     "link-revert", "Restore the previous HTTP configuration and restart Core.", "Revert trial now"),
+        "starting": "<p>Core is restarting. Refresh when local Home Assistant is back.</p>",
+        "busy": "<p>A pending HTTP change was not started by this session. The app will not change or confirm it.</p>",
+        "failed": "<p>A previous HTTP trial failed or rolled back. If it was the same app trial, you may "
+                  "retry after checking your device certificate and local access.</p>" + form(
+                      "link-start", "I checked the certificate and can reach Home Assistant locally.",
+                      "Retry Link enforcement trial"),
+        "existing": "<p>Home Assistant already trusts a different CA. The app will not replace it.</p>",
+        "local_tls": "<p>Core serves HTTPS directly. Adding a peer CA would also require a certificate for local HTTPS. "
+                     "The app will not make that change automatically.</p>",
+        "missing": "<p>Core is configured to use the app’s CA file, but the public file could not be found or read.</p>",
+        "configured": "<p>The app’s CA is configured to be required by Link. This does not show whether your "
+                      "Link tunnel or any particular device has authenticated.</p>",
+    }
+    return _page("Link certificate setup", f"""{notice}
+<section>
+<p>Enable remote access in Home Assistant Link before testing. Open this screen through a separate
+local admin session before applying changes. The Link restart may disconnect remote clients.</p>
+<p>Core rolls back an unconfirmed HTTP trial after about five minutes. Do not confirm it until you test both
+allowed and blocked connections. The normal Home Assistant login is still required.</p>
+{instructions.get(state, "")}
+<p><a href="link-setup">Refresh Link setup status</a> · <a href="./">Back to certificates</a></p>
+</section>""")
+
+
 def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str) -> str:
     """Render local HTML; every dynamic value other than trusted markup is escaped."""
 
@@ -569,6 +659,7 @@ def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str
 <h2>Certificate authority</h2>
 <p>Expires: {escape(ca["expires"])} ({ca_state})</p>
 <p>SHA-256 fingerprint: <code>{escape(ca["fingerprint"])}</code></p>
+<p><a href="link-setup">Set up Home Assistant Link</a></p>
 <p><a href="ca.pem">Download public CA certificate (PEM)</a></p>
 <form method="post" action="backup">{hidden}<button type="submit">Prepare encrypted CA backup</button></form>
 <p>Keep the backup offline and the CA passphrase separately. If you lose that passphrase,
@@ -686,7 +777,8 @@ def main() -> None:
         raise SystemExit("The Supervisor token is required to confirm secure Ingress support")
     stop = Event()
     with IngressServer(("0.0.0.0", 8099), store, notifications=enable_notifications,
-                       supported_supervisor=lambda: _supported_supervisor(token)) as server:
+                       supported_supervisor=lambda: _supported_supervisor(token),
+                       link_setup=LinkSetup(CoreHTTP(token), Path("/ssl"))) as server:
         if enable_notifications:
             Thread(
                 target=run_checks,

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Configure Home Assistant Link client certificate enforcement from the app using an opt-in Core trial.
+- Keep or revert the trial only after restarting, with automatic rollback if not confirmed.
+
 ## 0.1.3
 
 - Show issued certificates in responsive cards with compact expiry dates and expandable full serials.

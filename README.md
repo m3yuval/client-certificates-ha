@@ -1,6 +1,6 @@
 # Client Certificates for Home Assistant
 
-Home Assistant OS app proof of concept for issuing and tracking per-device TLS client certificates for Home Assistant Link. This is a certificate manager, not a proxy. It does not change Home Assistant, DNS, the existing server certificate, or the mobile app.
+Home Assistant OS app proof of concept for issuing and tracking per-device TLS client certificates for Home Assistant Link. This is a certificate manager, not a proxy. Its optional setup trial configures Link client authentication without changing DNS, the server certificate, or the mobile app.
 
 ## Install on a staging Home Assistant OS instance
 
@@ -8,8 +8,10 @@ Home Assistant OS app proof of concept for issuing and tracking per-device TLS c
 2. In **Settings → Apps → Install app → ⋮ → Repositories**, add the URL of this repository and install **Client Certificates**. Alternatively, copy the `client_certificates_ha/` source directory into the Supervisor's [local apps folder](https://contributors.home-assistant.io/apps/first-app/#1-get-access-to-the-local-apps-folder) and install it under **Local apps**. Never copy a data or credential directory. Start the app and open its Web UI as an administrator over HTTPS, for example via Link before enforcing client certificates. Do not submit signing passphrases over plain HTTP. The app does not publish a port.
 3. Create a dedicated signing CA with a unique strong passphrase. Create an encrypted recovery export before relying on the CA. Store the CA passphrase separately; it is required to restore the export. Refresh the export after issuance or renewal if you want the latest inventory available after recovery. Never use your CA key for the Home Assistant server certificate.
 4. Issue a certificate for a device (for example, `Test phone`). Download the protected PKCS#12 file (`.p12`) while signed in as the same administrator, transfer it securely to the device, and install it as a [VPN & app user certificate on Android](https://companion.home-assistant.io/docs/getting_started/#tls-client-authentication). Delete temporary copies after testing. Keep the bundle and its password out of chat, tickets, and source control.
-5. Copy only the CA's **public PEM** to Home Assistant's `/ssl` folder. In **Settings → System → Network → HTTP server**, set **SSL peer certificate path** to the public PEM and enable **Require client certificates for remote access**. First verify a separate local access path and keep it available; configuring a peer CA can also affect local HTTPS. Do not change the existing server certificate. Treat the Core restart/change as a staging action: verify local access first, and do not promote the pending HTTP configuration until verification succeeds. The app will not apply these settings in the POC. See the [HTTP integration docs](https://www.home-assistant.io/integrations/http/#http-server-settings).
-6. With Wi-Fi off, confirm a fresh Companion session loads and a background sensor updates. Confirm a separate fresh client without a certificate cannot reach the login page. Verify local access still works.
+5. Enable Link remote access if needed. Open the app from a confirmed local administrator session, select **Set up Home Assistant Link**, and start the trial. The app copies only the public CA to the shared SSL folder and calls the Core HTTP configuration API, which restarts Core. No change is made just by installing the app, generating a CA, or opening the setup screen.
+6. Once Core is back, verify local administrator access. With Wi-Fi off, verify a fresh Companion dashboard connection to the Link URL and a background sensor update. Using the same Link URL on a separate device without a client certificate, verify it fails before login. Then return to the app as the same administrator and select **Keep Link enforcement**. If anything fails, select **Revert trial now** from the local session or let Core roll back the unconfirmed trial after about five minutes.
+
+The app does not overwrite a different configured CA or a different pending HTTP change. It also stops if Core terminates HTTPS directly and does not already use the app's CA: adding a peer CA in that setup would change local HTTPS authentication too. That case requires a separately planned [manual configuration](https://www.home-assistant.io/integrations/http/#http-server-settings). Keep the public CA file while Core is configured to use it; uninstalling the app does not undo a confirmed Core setting. To turn off enforcement after keeping the trial, use the native HTTP server settings from a local admin session. Link enforcement does not cover other routes such as third-party tunnels and does not replace normal login.
 
 ## Renewal, expiration, and recovery
 
@@ -26,7 +28,3 @@ Restore the encrypted recovery export into an empty app instance and verify that
 ## Develop and test
 
 Use Python 3.11 or newer and install `client_certificates_ha/requirements.txt`. Run `python -m unittest discover -s tests -v` from this directory. No real domains, house/device inventories, current credentials, or personal data belong in fixtures, logs, source, or issues.
-
-## Not in the POC
-
-The optional Link configuration wizard is a separate phase. It would use the Core configuration API, require deliberate enabling, preserve unrelated HTTP settings, and confirm local and remote access before promoting a pending change. There is no automatic change when a CA is created.

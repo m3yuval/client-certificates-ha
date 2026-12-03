@@ -16,6 +16,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives.serialization import pkcs12
 
 from client_certificates_ha import alerts, web
+from client_certificates_ha.link_setup import LinkSetup
+from test_link_setup import FakeCore
 from client_certificates_ha.pki import Store
 
 ADMIN = {"X-Remote-User-Id": "a" * 32, "X-Remote-User-Groups": "system-admin,system-users"}
@@ -137,6 +139,28 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(self.form("/initialize", data, admin=ADMIN_2)[0], 403)
         self.assertEqual(self.form("/initialize", {**data, "csrf": "0" * 64})[0], 403)
         self.assertIsNone(self.store.status()["ca"])
+
+    def test_link_setup_in_ingress_requires_confirmed_admin_and_fresh_trial(self):
+        core = FakeCore()
+        self.server.link_setup = LinkSetup(core, self.tmp)
+        csrf = self.initialize()
+        self.assertEqual(self.http("GET", "/link-setup", headers=NON_ADMIN)[0], 403)
+        self.assertEqual(self.http("GET", "/link-setup")[0], 200)
+        self.assertIsNone(core.state["pending"])
+        self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"})[0], 409)
+        self.assertEqual(self.issue(csrf)[0], 200)
+        self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"}, admin=ADMIN_2)[0], 403)
+        self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "no"})[0], 409)
+        self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"},
+                                   extra={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertIsNone(core.state["pending"])
+        self.assertEqual(self.form("/link-start", {"csrf": csrf, "confirm": "yes"})[0], 200)
+        self.assertNotIn(b'Keep Link enforcement', self.http("GET", "/link-setup")[2])
+        core.boot()
+        self.assertIn(b'Keep Link enforcement', self.http("GET", "/link-setup")[2])
+        self.assertNotIn(b'Keep Link enforcement', self.http("GET", "/link-setup", headers=ADMIN_2)[2])
+        self.assertEqual(self.form("/link-keep", {"csrf": csrf, "confirm": "yes"})[0], 200)
+        self.assertTrue(core.state["stable"]["ssl_peer_certificate_remote"])
 
     def test_initialize_issue_and_renew_over_http(self):
         csrf = self.initialize()
