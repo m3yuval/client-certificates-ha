@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+- Add app store and app details artwork. No change to certificate behavior.
+
 ## 0.1.5
 
 - Add an explicit Force trial for direct Core HTTPS. It affects both local HTTPS and Link, and still requires post-restart confirmation.
