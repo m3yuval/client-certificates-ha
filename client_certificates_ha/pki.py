@@ -1,0 +1,256 @@
+"""Local, single-CA store. The locked index is public metadata (not encrypted).
+
+An authenticated, encrypted snapshot contains the CA signing key, certificate and
+issuance history. The original CA passphrase unlocks it; no separate backup
+password, escrow, or recovery path exists. Device keys only exist in memory and
+the returned encrypted PKCS#12. Restoring an old snapshot rolls back the index,
+not credentials already issued. The index isn't a certificate revocation list.
+The store expects an application-owned Linux directory, not a network share.
+"""
+import base64
+import fcntl
+import json
+import os
+import re
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, serialization as ser
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+MAGIC = b"HACERT-BACKUP\x01"
+MAX_BACKUP = 1024 * 1024
+UTC = timezone.utc
+
+
+def _now():
+    return datetime.now(UTC).replace(microsecond=0)
+
+
+def _password(value):
+    if not isinstance(value, str) or len(value) < 12:
+        raise ValueError("Use a passphrase of at least 12 characters.")
+    raw = value.encode("utf-8")
+    if len(raw) > 256 or b"\x00" in raw:
+        raise ValueError("Passphrase too long or contains a NUL.")
+    return raw
+
+
+def _label(value):
+    if not (isinstance(value, str) and value and value == value.strip()
+            and value.isprintable() and len(value.encode("utf-8")) <= 64):
+        raise ValueError("Use a printable device name of up to 64 UTF-8 bytes.")
+    return value
+
+
+def _json(data):
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def _cipher(password, salt):
+    key = Scrypt(salt=salt, length=32, n=2**16, r=8, p=1).derive(password)
+    return AESGCM(key)
+
+
+def _seal(content, password):
+    salt, nonce = os.urandom(16), os.urandom(12)
+    blob = MAGIC + salt + nonce + _cipher(password, salt).encrypt(nonce, _json(content), MAGIC)
+    if len(blob) > MAX_BACKUP:
+        raise ValueError("Certificate inventory is full.")
+    return blob
+
+
+def _open(blob, password):
+    if not isinstance(blob, bytes) or len(blob) > MAX_BACKUP or not blob.startswith(MAGIC):
+        raise ValueError("Invalid backup format.")
+    offset = len(MAGIC)
+    if len(blob) < offset + 44:
+        raise ValueError("Invalid backup length.")
+    salt, nonce = blob[offset:offset+16], blob[offset+16:offset+28]
+    try:
+        plain = _cipher(password, salt).decrypt(nonce, blob[offset+28:], MAGIC)
+        return json.loads(plain)
+    except (InvalidTag, ValueError, RecursionError):
+        raise ValueError("Incorrect CA passphrase or invalid backup.") from None
+
+
+def _usage(is_ca):
+    return x509.KeyUsage(digital_signature=not is_ca, content_commitment=False,
+                         key_encipherment=False, data_encipherment=False,
+                         key_agreement=False, key_cert_sign=is_ca, crl_sign=is_ca,
+                         encipher_only=False, decipher_only=False)
+
+
+def _name(label):
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
+
+
+def _builder(subject, issuer, pub, issuer_pub, start, end, *, ca):
+    return (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+            .public_key(pub).serial_number(x509.random_serial_number())
+            .not_valid_before(start).not_valid_after(end)
+            .add_extension(x509.BasicConstraints(ca=ca, path_length=0 if ca else None), True)
+            .add_extension(_usage(ca), True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(pub), False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_pub), False))
+
+
+def _validate(content):
+    """Accept only our single-key, self-signed P-256 client-CA snapshot format."""
+    try:
+        if set(content) != {"cert", "key", "devices"}:
+            raise ValueError
+        cert = x509.load_pem_x509_certificate(content["cert"].encode("ascii"))
+        key = ser.load_pem_private_key(content["key"].encode("ascii"), None)
+        pub = cert.public_key()
+        if not (isinstance(key, ec.EllipticCurvePrivateKey)
+                and isinstance(key.curve, ec.SECP256R1)
+                and isinstance(pub, ec.EllipticCurvePublicKey)
+                and pub.public_numbers() == key.public_key().public_numbers()
+                and isinstance(cert.signature_hash_algorithm, hashes.SHA256)
+                and cert.issuer == cert.subject
+                and cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+                    == x509.BasicConstraints(ca=True, path_length=0)
+                and cert.extensions.get_extension_for_class(x509.KeyUsage).value == _usage(True)):
+            raise ValueError
+        cert.verify_directly_issued_by(cert)
+        if not cert.not_valid_before_utc <= _now() < cert.not_valid_after_utc:
+            raise ValueError
+        serials = set()
+        if not isinstance(content["devices"], list):
+            raise ValueError
+        for record in content["devices"]:
+            if (set(record) != {"label", "serial", "expires"} or not _label(record["label"])
+                    or not re.fullmatch("[1-9A-F][0-9A-F]{0,39}", record["serial"])
+                    or record["serial"] in serials):
+                raise ValueError
+            end = datetime.fromisoformat(record["expires"])
+            if not cert.not_valid_before_utc < end <= cert.not_valid_after_utc:
+                raise ValueError
+            serials.add(record["serial"])
+        return cert, key
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidSignature,
+            UnsupportedAlgorithm, x509.ExtensionNotFound, x509.DuplicateExtension):
+        raise ValueError("Invalid CA, key, certificate dates, or device inventory.") from None
+
+
+class Store:
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = self.root / "state.json"
+
+    @contextmanager
+    def _lock(self):
+        fd = os.open(self.root / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _read(self):
+        try:
+            return json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            raise ValueError("No CA configured.") from None
+
+    def _write(self, content, backup):
+        public = {"cert": content["cert"], "devices": content["devices"],
+                  "backup": base64.b64encode(backup).decode("ascii")}
+        fd, path = tempfile.mkstemp(dir=self.root)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(_json(public))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path, self.path)
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(path).unlink(missing_ok=True)
+
+    def status(self) -> dict:
+        with self._lock():
+            if not self.path.exists():
+                return {"ca": None, "devices": []}
+            state = self._read()
+            cert = x509.load_pem_x509_certificate(state["cert"].encode("ascii"))
+            fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
+            return {"ca": {"expires": cert.not_valid_after_utc.isoformat(),
+                           "fingerprint": fingerprint}, "devices": state["devices"]}
+
+    def initialize(self, password: str) -> None:
+        pw = _password(password)
+        with self._lock():
+            if self.path.exists():
+                raise ValueError("CA already configured.")
+            start = _now()
+            key = ec.generate_private_key(ec.SECP256R1())
+            name = _name("Home Assistant Client Certificate CA")
+            cert = _builder(name, name, key.public_key(), key.public_key(),
+                            start-timedelta(minutes=5), start+timedelta(days=3650),
+                            ca=True).sign(key, hashes.SHA256())
+            content = {"key": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8,
+                                                ser.NoEncryption()).decode("ascii"),
+                       "cert": cert.public_bytes(ser.Encoding.PEM).decode("ascii"), "devices": []}
+            self._write(content, _seal(content, pw))
+
+    def ca_pem(self) -> bytes:
+        with self._lock():
+            return self._read()["cert"].encode("ascii")
+
+    def issue(self, label: str, ca_password: str, bundle_password: str, days: int = 365) -> bytes:
+        label = _label(label)
+        pw, bundle_pw = _password(ca_password), _password(bundle_password)
+        if pw == bundle_pw:
+            raise ValueError("Use a different passphrase for the device bundle.")
+        if type(days) is not int or not 1 <= days <= 365:
+            raise ValueError("Validity must be between 1 and 365 days.")
+        with self._lock():
+            state = self._read()
+            content = _open(base64.b64decode(state["backup"], validate=True), pw)
+            ca, key = _validate(content)
+            if (content["cert"], content["devices"]) != (state["cert"], state["devices"]):
+                raise ValueError("Stored index does not match encrypted CA snapshot.")
+            now = _now()
+            end = now + timedelta(days=days)
+            if end > ca.not_valid_after_utc:
+                raise ValueError("Requested certificate would outlive the CA.")
+            device = ec.generate_private_key(ec.SECP256R1())
+            leaf = (_builder(_name(label), ca.subject, device.public_key(), key.public_key(),
+                             max(ca.not_valid_before_utc, now-timedelta(minutes=5)), end, ca=False)
+                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False)
+                    .sign(key, hashes.SHA256()))
+            serial = format(leaf.serial_number, "X")
+            if serial == format(ca.serial_number, "X") or any(r["serial"] == serial for r in content["devices"]):
+                raise ValueError("Serial collision. Please retry.")
+            bundle = pkcs12.serialize_key_and_certificates(
+                label.encode("utf-8"), device, leaf, [ca], ser.BestAvailableEncryption(bundle_pw))
+            content["devices"].append({"label": label, "serial": serial, "expires": end.isoformat()})
+            self._write(content, _seal(content, pw))
+            return bundle
+
+    def export_backup(self) -> bytes:
+        with self._lock():
+            return base64.b64decode(self._read()["backup"], validate=True)
+
+    def restore_backup(self, data: bytes, password: str) -> None:
+        pw = _password(password)
+        with self._lock():
+            if self.path.exists():
+                raise ValueError("Restore is allowed only into an empty store.")
+            content = _open(data, pw)
+            _validate(content)
+            self._write(content, data)

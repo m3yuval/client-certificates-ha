@@ -1,0 +1,11 @@
+__pycache__
+*.pyc
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+*.sqlite*
+*.db
+.env*
