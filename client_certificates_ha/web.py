@@ -26,6 +26,8 @@ from .alerts import expiry_band, run_checks
 from .pki import MAX_BACKUP, Store
 
 SUPERVISOR_IP = "172.30.32.2"
+MIN_SUPERVISOR = (2026, 11, 0)
+MIN_SUPERVISOR_TEXT = ".".join(map(str, MIN_SUPERVISOR))
 FORM_LIMIT = 8192
 MULTIPART_LIMIT = MAX_BACKUP + FORM_LIMIT
 LOG = logging.getLogger(__name__)
@@ -195,7 +197,7 @@ class IngressHandler(BaseHTTPRequestHandler):
         return tokens[0] if len(tokens) == 1 else ""
 
     def _admin(self) -> str | None:
-        # Supervisor 2026.12.0+ strips incoming X-Remote-User-* identity/group
+        # Supervisor 2026.11.0+ strips incoming X-Remote-User-* identity/group
         # headers and supplies its own effective group memberships. Ignore all
         # forwarded addresses; account role headers only count from its TCP IP.
         if self.client_address[0] != self.server.trusted_peer:
@@ -215,7 +217,7 @@ class IngressHandler(BaseHTTPRequestHandler):
         # from the browser without sanitization. Recheck the version before
         # relying on it; do not cache across an in-place Supervisor downgrade.
         if not self.server.supported_supervisor():
-            self._respond(HTTPStatus.SERVICE_UNAVAILABLE, b"Requires Home Assistant Supervisor 2026.12.0 or newer.\n")
+            self._respond(HTTPStatus.SERVICE_UNAVAILABLE, f"Requires Home Assistant Supervisor {MIN_SUPERVISOR_TEXT} or newer.\n".encode())
             return None
         return user_id
 
@@ -451,7 +453,7 @@ def _supported_supervisor(token: str) -> bool:
             return False
         version = envelope["data"]["supervisor"]
         parsed = re.fullmatch(r"(\d{4})\.(\d{1,2})\.(\d{1,3})", version, re.ASCII)
-        return bool(parsed and tuple(map(int, parsed.groups())) >= (2026, 12, 0))
+        return bool(parsed and tuple(map(int, parsed.groups())) >= MIN_SUPERVISOR)
     except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
         return False
     finally:

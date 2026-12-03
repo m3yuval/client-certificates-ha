@@ -4,7 +4,7 @@ Home Assistant OS app proof of concept for issuing and tracking per-device TLS c
 
 ## Install on a staging Home Assistant OS instance
 
-1. Verify the instance runs Core 2026.12 or newer and Supervisor 2026.12 or newer.
+1. Verify the instance runs Core 2026.12 or newer and Supervisor 2026.11.0 or newer.
 2. In **Settings → Apps → Install app → ⋮ → Repositories**, add the URL of this repository and install **Client Certificates**. Alternatively, copy the `client_certificates_ha/` source directory into the Supervisor's [local apps folder](https://contributors.home-assistant.io/apps/first-app/#1-get-access-to-the-local-apps-folder) and install it under **Local apps**. Never copy a data or credential directory. Start the app and open its Web UI as an administrator over HTTPS, for example via Link before enforcing client certificates. Do not submit signing passphrases over plain HTTP. The app does not publish a port.
 3. Create a dedicated signing CA with a unique strong passphrase. Create an encrypted recovery export before relying on the CA. Store the CA passphrase separately; it is required to restore the export. Refresh the export after issuance or renewal if you want the latest inventory available after recovery. Never use your CA key for the Home Assistant server certificate.
 4. Issue a certificate for a device (for example, `Test phone`). Download the protected PKCS#12 file (`.p12`), transfer it securely to the device, and install it as a [VPN & app user certificate on Android](https://companion.home-assistant.io/docs/getting_started/#tls-client-authentication). Delete temporary copies after testing. Keep the bundle and its password out of chat, tickets, and source control.

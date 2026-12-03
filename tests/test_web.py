@@ -196,7 +196,8 @@ class IngressTest(unittest.TestCase):
 class SupervisorApiTest(unittest.TestCase):
     def test_version_is_separate_from_core_and_fails_closed(self):
         for supervisor, result, expected in (
-            ("2026.11.9", "ok", False), ("2026.12.0", "ok", True), ("2027.1.1", "ok", True),
+            ("2026.10.2", "ok", False), ("2026.11.0", "ok", True), ("2026.11.1", "ok", True),
+            ("2026.12.0", "ok", True), ("2027.1.1", "ok", True),
             ("2026.12.0.dev0", "ok", False), ("2026.12.0", "error", False), (None, "ok", False),
         ):
             with self.subTest(version=supervisor, result=result), patch("client_certificates_ha.web.http.client.HTTPConnection") as mocked:
