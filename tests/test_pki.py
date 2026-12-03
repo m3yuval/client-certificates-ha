@@ -38,6 +38,8 @@ class PkiTests(unittest.TestCase):
         self.assertTrue(ca.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign)
         self.assertEqual(ca.extensions.get_extension_for_class(x509.BasicConstraints).value,
                          x509.BasicConstraints(ca=True, path_length=0))
+        self.assertEqual(second.status()["ca"]["name"], ca.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value)
+        self.assertEqual(second.status()["ca"]["expires"], ca.not_valid_after_utc.isoformat())
         self.assertEqual(second.status()["ca"]["fingerprint"], ca.fingerprint(hashes.SHA256()).hex(":").upper())
         self.assertEqual(stat.S_IMODE(second.path.stat().st_mode), 0o600)
         with self.assertRaises(ValueError):

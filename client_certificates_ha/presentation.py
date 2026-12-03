@@ -60,9 +60,9 @@ details[open]>summary{margin-bottom:.25rem}
 a,button,summary,input{touch-action:manipulation}
 .notice,.status{background:var(--warn-soft);color:var(--warn);padding:.7rem .8rem;
   border:1px solid currentColor;border-radius:.65rem;margin:.75rem 0}
-.heading-row,.ca-top,.ca-actions,.cert-name,.settings-status{
+.heading-row,.ca-top,.ca-actions,.settings-status{
   display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .65rem}
-.heading-row,.ca-top,.cert-name{justify-content:space-between}
+.heading-row,.ca-top{justify-content:space-between}
 .ca-top h2{display:flex;align-items:center}
 .ca-top h2 .icon{width:1.25rem;height:1.25rem;color:var(--accent)}
 .pill{display:inline-flex;align-items:center;width:fit-content;
@@ -73,20 +73,32 @@ a,button,summary,input{touch-action:manipulation}
 .pill.danger{color:var(--danger);background:var(--danger-soft)}
 .pill.quiet,.count{color:var(--muted);background:var(--inset)}
 .count{font-size:.8rem;font-weight:700;border:1px solid var(--edge);border-radius:.5rem;padding:.22rem .5rem}
-.cert-list{list-style:none;padding:0;margin:.6rem 0 .9rem;display:grid;gap:.75rem;
-  grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr))}
-.cert-card{border:1px solid var(--edge);border-radius:1rem;padding:.83rem;
-  min-width:0;background:var(--surface);box-shadow:var(--shadow);display:grid;align-content:start;gap:.6rem}
-.cert-name h3{min-width:0}
+.cert-list{list-style:none;padding:0;margin:.55rem 0 .8rem;display:grid;gap:.32rem}
+.cert-card{border:1px solid var(--edge);border-radius:.65rem;min-width:0;background:var(--surface)}
+.cert-fold>summary{
+  list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;
+  gap:.42rem;min-height:2.75rem;margin:0;padding:.4rem .62rem;font-size:.9rem;color:var(--ink)
+}
+.cert-fold>summary::-webkit-details-marker{display:none}
+.cert-fold>summary::marker{content:""}
+.cert-fold>summary::after{
+  content:"";width:.42rem;height:.42rem;border:solid var(--muted);border-width:0 2px 2px 0;
+  transform:rotate(45deg);margin:0 .18rem .16rem
+}
+.cert-fold[open]>summary::after{transform:rotate(225deg);margin-bottom:-.14rem}
+.cert-fold>summary:hover{background:var(--inset);border-radius:.58rem}
+.cert-name{min-width:0;overflow-wrap:anywhere}
 .cert-facts,.caption,.metadata,.settings-status{color:var(--muted);font-size:.82rem}
+.ca-identity{display:grid;gap:.15rem}
+.ca-name{font-weight:750;overflow-wrap:anywhere}
+.cert-body{display:grid;gap:.48rem;border-top:1px solid var(--edge);padding:.55rem .62rem .65rem}
 .metadata{display:grid;gap:.25rem;text-align:start;min-width:0}
 .metadata code{overflow-wrap:anywhere}
-.cert-card details{border-top:1px solid var(--edge)}
 .cert-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.38rem}
 .cert-actions .action{width:100%;min-width:0}
 .cert-actions .secondary-disabled{color:var(--muted);font-weight:500;background:var(--inset);cursor:default}
 .ca-actions form{display:block;margin:0}
-.ca-details>summary,.cert-card summary{font-size:.82rem;color:var(--muted)}
+.ca-details>summary{font-size:.82rem;color:var(--muted)}
 .settings-status{padding-block:.25rem .85rem}
 .empty{padding:1rem;background:var(--inset);border:1px dashed var(--edge);
   border-radius:.65rem;color:var(--muted);margin:.6rem 0 .9rem}
@@ -94,7 +106,7 @@ a,button,summary,input{touch-action:manipulation}
 hr{border:0;border-top:1px solid var(--edge);margin:.7rem 0}
 @media(max-width:24rem){
   main{padding:.7rem}
-  section:not(.inventory),.cert-card{padding:.68rem}
+  section:not(.inventory){padding:.68rem}
   .cert-actions .action{padding-right:.34rem;padding-left:.34rem;font-size:.8rem}
 }
 """
@@ -142,7 +154,9 @@ def _certificate(device: dict, now: datetime, generation: str) -> str:
     )
     return f"""
 <li class="cert-card">
-  <div class="cert-name"><h3>{escape(device["label"])}</h3><span class="pill {tone}">{status}</span></div>
+<details class="cert-fold" name="client-certificates">
+  <summary><span class="cert-name">{escape(device["label"])}</span><span class="pill {tone}">{status}</span></summary>
+  <div class="cert-body">
   <p class="cert-facts">Expires <time datetime="{raw_expiry}" title="{raw_expiry}">{date}</time> (UTC)</p>
   <div class="cert-actions">
     <a class="action primary" href="rotate/{serial}">{_icon("rotate")}Rotate</a>
@@ -150,7 +164,9 @@ def _certificate(device: dict, now: datetime, generation: str) -> str:
     {saved}
     <a class="action danger" href="delete/{serial}">{_icon("delete")}Delete record</a>
   </div>
-  <details><summary>Certificate details</summary><p class="metadata">{generation}<br>Serial <code>{serial}</code></p></details>
+  <p class="metadata">{generation}<br>Serial <code>{serial}</code></p>
+  </div>
+</details>
 </li>"""
 
 
@@ -179,7 +195,10 @@ def _ca_card(ca: dict, now: datetime, hidden: str) -> str:
     return f"""
 <section class="ca-card">
 <div class="ca-top"><h2>{_icon("ca")} Certificate authority</h2><span class="pill {tone}">{state}</span></div>
+<div class="ca-identity">
+<p class="ca-name">{escape(ca.get("name") or "Unnamed CA")}</p>
 <p class="caption">Expires <time datetime="{escape(ca["expires"], quote=True)}">{date}</time> (UTC)</p>
+</div>
 <div class="ca-actions">
 <a class="action" href="link-setup">Set up Home Assistant Link</a>
 </div>
@@ -244,8 +263,8 @@ def dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str,
     summary = "Expiry summary on" if notifications else "Expiry summary off"
     return f"""{notice}
 {_ca_card(ca, now, hidden)}
-<section class="inventory">
-<div class="heading-row"><h2>Client certificates</h2><span class="count">{len(devices)}</span></div>
+<section class="inventory" aria-labelledby="inventory-heading">
+<div class="heading-row"><h2 id="inventory-heading">Client certificates</h2><span class="count">{len(devices)}</span></div>
 {inventory}
 </section>
 {_issue_form(hidden, opened=not devices or bool(message))}

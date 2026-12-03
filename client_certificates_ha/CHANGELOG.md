@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- Fold the certificate inventory into compact rows with name and expiry status visible. Open one row for its details and actions.
+- Show the CA certificate’s name and expiry date directly on its card.
+
 ## 0.1.9
 
 - Rotate from a certificate card: issue a new key and certificate under the same name without deleting the old record.

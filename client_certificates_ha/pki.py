@@ -231,7 +231,9 @@ class Store:
             state = self._read()
             cert = x509.load_pem_x509_certificate(state["cert"].encode("ascii"))
             fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
-            return {"ca": {"expires": cert.not_valid_after_utc.isoformat(),
+            common_names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+            name = common_names[0].value if common_names else cert.subject.rfc4514_string()
+            return {"ca": {"name": name, "expires": cert.not_valid_after_utc.isoformat(),
                            "fingerprint": fingerprint},
                     "devices": [{"retained": False, **row} for row in state["devices"]]}
 
