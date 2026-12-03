@@ -40,6 +40,7 @@ DECIMAL = re.compile(r"[0-9]{1,10}")
 DELETE_PATH = re.compile(r"/delete/([1-9A-F][0-9A-F]{0,39})")
 REDOWNLOAD_PATH = re.compile(r"/download-again/([1-9A-F][0-9A-F]{0,39})")
 DOWNLOAD_PATH = re.compile(r"/download/([0-9a-f]{48})")
+FORCE_PHRASE = "REQUIRE LOCAL CERTIFICATES"
 DOWNLOAD_TTL = 120
 DOWNLOAD_READS = 4
 DOWNLOAD_PER_USER = 2
@@ -52,11 +53,13 @@ POST_FIELDS = {
     "/delete": {"csrf", "ca_password", "serial", "confirm"},
     "/download-again": {"csrf", "ca_password", "serial"},
     "/link-start": {"csrf", "confirm"},
+    "/link-force": {"csrf", "confirm", "phrase"},
     "/link-keep": {"csrf", "confirm"},
     "/link-revert": {"csrf", "confirm"},
 }
 FORM_ERRORS = {
     "/link-start": "Could not start the Link trial.",
+    "/link-force": "Could not start the local HTTPS and Link trial.",
     "/link-keep": "Could not confirm the Link trial.",
     "/link-revert": "Could not revert the Link trial.",
     "/initialize": "Couldn't create the CA. Check the passphrase or whether a CA already exists.",
@@ -493,19 +496,22 @@ I understand this deletes only the local record and does not revoke the certific
 
     def _apply(self, fields: dict[str, str | bytes], user_id: str) -> None:
         store = self.server.store
-        if self.path in {"/link-start", "/link-keep", "/link-revert"}:
+        if self.path in {"/link-start", "/link-force", "/link-keep", "/link-revert"}:
             if (setup := self.server.link_setup) is None:
                 raise LinkSetupError("Link setup is unavailable.")
             if fields["confirm"] != "yes":
                 raise LinkSetupError("Confirm the action before continuing.")
-            if self.path == "/link-start":
+            if self.path in {"/link-start", "/link-force"}:
+                force = self.path == "/link-force"
+                if force and fields["phrase"] != FORCE_PHRASE:
+                    raise LinkSetupError(f"To start the Force trial, type {FORCE_PHRASE} exactly.")
                 snapshot = store.status()
                 now = datetime.now(UTC)
                 if not snapshot["ca"] or not any(
                     datetime.fromisoformat(row["expires"]) > now for row in snapshot["devices"]
                 ):
                     raise LinkSetupError("Issue and install a valid device certificate before starting a trial.")
-                setup.start(user_id, store.ca_pem())
+                setup.start(user_id, store.ca_pem(), force_local_tls=force)
                 self._link_page(user_id, "Trial requested. Core is restarting. Reopen this screen from the local network when Core is ready.")
             else:
                 keep = self.path == "/link-keep"
@@ -578,14 +584,25 @@ Keep this page open until the file is saved.</p>
 
 
 def _link_html(csrf: str, state: str, message: str = "") -> str:
-    def form(action: str, checkbox: str, button: str) -> str:
+    def form(action: str, checkbox: str, button: str, extra: str = "") -> str:
         return (
             f'<form method="post" action="{action}"><input type="hidden" name="csrf" '
             f'value="{escape(csrf, quote=True)}"><label><span><input type="checkbox" '
             f'name="confirm" value="yes" required> {checkbox}</span></label>'
-            f'<button type="submit">{button}</button></form>'
+            f'{extra}<button type="submit">{button}</button></form>'
         )
 
+    force_form = (
+        "<p><strong>Force affects local HTTPS as well as Link.</strong> Local browsers, apps, and proxies "
+        "that connect directly to Core HTTPS may stop working without a client certificate. "
+        "Check any integrations and proxies that must stay connected. Do not change or disable your server TLS.</p>"
+        "<p>Prepare a local admin browser with an installed certificate and a recovery path independent of "
+        "Core HTTPS (for example, a working host console). Then test both routes before keeping the change.</p>"
+        + form("link-force", "My local admin browser has a client certificate and my recovery path works.",
+               "Force: start local HTTPS and Link trial",
+               f'<label>Type <code>{FORCE_PHRASE}</code> to proceed '
+               '<input name="phrase" required maxlength="26" autocomplete="off" spellcheck="false"></label>')
+    )
     notice = f'<p class="status" role="alert">{escape(message)}</p>' if message else ""
     instructions = {
         "ready": "<p>This copies only the app’s public CA into the shared SSL folder and restarts Core for a trial. "
@@ -596,7 +613,7 @@ def _link_html(csrf: str, state: str, message: str = "") -> str:
                  "and a sensor update on cellular. Using the same Link address, confirm that a separate device "
                  "without a certificate cannot reach the login page.</p>" + form(
                      "link-keep", "Local access works, the certified client works, and the no-certificate client was rejected.",
-                     "Keep Link enforcement") + "<hr>" + form(
+                     "Keep certificate enforcement") + "<hr>" + form(
                      "link-revert", "Restore the previous HTTP configuration and restart Core.", "Revert trial now"),
         "starting": "<p>Core is restarting. Refresh when local Home Assistant is back.</p>",
         "busy": "<p>A pending HTTP change was not started by this session. The app will not change or confirm it.</p>",
@@ -605,8 +622,8 @@ def _link_html(csrf: str, state: str, message: str = "") -> str:
                       "link-start", "I checked the certificate and can reach Home Assistant locally.",
                       "Retry Link enforcement trial"),
         "existing": "<p>Home Assistant already trusts a different CA. The app will not replace it.</p>",
-        "local_tls": "<p>Core serves HTTPS directly. Adding a peer CA would also require a certificate for local HTTPS. "
-                     "The app will not make that change automatically.</p>",
+        "local_tls": force_form,
+        "force_retry": "<p>The previous trial failed or rolled back. Fix the cause before retrying.</p>" + force_form,
         "missing": "<p>Core is configured to use the app’s CA file, but the public file could not be found or read.</p>",
         "configured": "<p>The app’s CA is configured to be required by Link. This does not show whether your "
                       "Link tunnel or any particular device has authenticated.</p>",

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- Add an explicit Force trial for direct Core HTTPS. It affects both local HTTPS and Link, and still requires post-restart confirmation.
+
 ## 0.1.4
 
 - Configure Home Assistant Link client certificate enforcement from the app using an opt-in Core trial.

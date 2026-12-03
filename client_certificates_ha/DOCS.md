@@ -10,3 +10,5 @@ Deleting an issuance record affects only the inventory, future expiry notices,
 and future backups. It does not invalidate the issued client certificate.
 If Android Companion cannot download a bundle, try issuing and downloading it
 in the same authenticated HTTPS session in Chrome.
+
+When Core serves HTTPS directly, the separate Force trial also requires client certificates on local HTTPS. Prepare a certified local admin browser and an independent recovery route before using it.

@@ -26,6 +26,10 @@ class LinkSetupError(Exception):
     """A safe, user-facing message with no credentials or server details."""
 
 
+def _requires_local_override(config: dict) -> bool:
+    return bool((config.get("ssl_certificate") or config.get("ssl_key")) and not config.get(CA_PATH))
+
+
 def _config(slot: dict) -> dict:
     return {key: value for key, value in slot.items() if key not in META}
 
@@ -135,12 +139,15 @@ class LinkSetup:
             state = self._state()
             if self._is_our_trial(state, owner):
                 return "trial" if state.get("active_config_type") == "pending" and state.get("revert_at") else "starting"
-            if state["pending"] is not None:
-                if state["pending"].get("error") is not None:
-                    return "failed"
-                return "busy"
             stable = state["stable"]
-            if stable.get(CA_PATH) not in (None, str(self._target(pem))):
+            target = str(self._target(pem))
+            pending = state["pending"]
+            if pending is not None:
+                desired = {**_config(stable), CA_PATH: target, REQUIRE_REMOTE: True}
+                if pending.get("error") is not None and _config(pending) == desired:
+                    return "force_retry" if _requires_local_override(stable) else "failed"
+                return "busy"
+            if stable.get(CA_PATH) not in (None, target):
                 return "existing"
             if stable.get(CA_PATH) == str(self._target(pem)) and stable.get(REQUIRE_REMOTE) is True:
                 try:
@@ -149,11 +156,11 @@ class LinkSetup:
                 except OSError:
                     return "missing"
                 return "configured"
-            if (stable.get("ssl_certificate") or stable.get("ssl_key")) and not stable.get(CA_PATH):
+            if _requires_local_override(stable):
                 return "local_tls"
             return "ready"
 
-    def start(self, owner: str, pem: bytes) -> None:
+    def start(self, owner: str, pem: bytes, *, force_local_tls: bool = False) -> None:
         try:
             cert = x509.load_pem_x509_certificate(pem)
             valid = (cert.public_bytes(Encoding.PEM) == pem
@@ -172,8 +179,10 @@ class LinkSetup:
                 raise LinkSetupError("Core must be using its stable HTTP settings before starting a trial.")
             if prior not in (None, str(target)):
                 raise LinkSetupError("An existing Home Assistant CA is configured. The app will not replace it.")
-            if (stable.get("ssl_certificate") or stable.get("ssl_key")) and not prior:
-                raise LinkSetupError("Core serves HTTPS directly. Adding a peer CA would also change local HTTPS access; no changes made.")
+            if _requires_local_override(stable) and not force_local_tls:
+                raise LinkSetupError("Core serves HTTPS directly. This also affects local access; use the separate Force trial form.")
+            if force_local_tls and not _requires_local_override(stable):
+                raise LinkSetupError("Force is only for direct Core HTTPS without a peer CA. Refresh the setup screen.")
             if prior == str(target) and stable.get(REQUIRE_REMOTE) is True:
                 raise LinkSetupError("The app CA is already configured for Link.")
             candidate = {**stable, CA_PATH: str(target), REQUIRE_REMOTE: True}

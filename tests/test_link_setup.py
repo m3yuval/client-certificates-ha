@@ -170,6 +170,48 @@ class LinkSetupTest(unittest.TestCase):
         replacement.start("a", self.pem)
         self.assertIsNone(self.core.state["pending"]["error"])
 
+    def test_force_opts_in_to_local_https_without_replacing_server_certificate(self):
+        self.core.state["stable"].update(ssl_certificate="/ssl/server.pem", ssl_key="/ssl/server-key.pem")
+        before = deepcopy(self.core.state["stable"])
+        self.assertEqual(self.wizard.status("a", self.pem), "local_tls")
+        with self.assertRaisesRegex(LinkSetupError, "separate Force"):
+            self.wizard.start("a", self.pem)
+        self.wizard.start("a", self.pem, force_local_tls=True)
+        self.assertEqual(self.core.state["stable"], before)
+        pending = self.core.state["pending"]
+        self.assertEqual(pending["ssl_certificate"], before["ssl_certificate"])
+        self.assertEqual(pending["ssl_key"], before["ssl_key"])
+        self.assertTrue(pending[REQUIRE_REMOTE])
+        self.assertIsNone(self.core.state["revert_at"])
+        self.core.boot()
+        self.wizard.refresh_trial("a")
+        self.wizard.finish("a", keep=False)
+        self.assertEqual(self.core.state["stable"], before)
+
+    def test_force_preserves_unrelated_conflict_protection(self):
+        with self.assertRaisesRegex(LinkSetupError, "only for direct Core HTTPS"):
+            self.wizard.start("a", self.pem, force_local_tls=True)
+        self.core.state["stable"].update(ssl_certificate="/ssl/server.pem", ssl_key="/ssl/server-key.pem")
+        self.core.state["pending"] = {"server_port": 84, "error": "apply_failed"}
+        self.assertEqual(self.wizard.status("a", self.pem), "busy")
+        with self.assertRaisesRegex(LinkSetupError, "Another HTTP configuration"):
+            self.wizard.start("a", self.pem, force_local_tls=True)
+        self.core.state["pending"] = None
+        self.core.state["stable"][CA_PATH] = "/ssl/other.pem"
+        with self.assertRaisesRegex(LinkSetupError, "existing"):
+            self.wizard.start("a", self.pem, force_local_tls=True)
+        self.assertFalse(list(self.directory.iterdir()))
+
+    def test_failed_force_trial_still_requires_force(self):
+        self.core.state["stable"]["ssl_certificate"] = "/ssl/server.pem"
+        self.wizard.start("a", self.pem, force_local_tls=True)
+        self.core.state["pending"]["error"] = "not_promoted"
+        self.assertEqual(self.wizard.status("a", self.pem), "force_retry")
+        with self.assertRaisesRegex(LinkSetupError, "separate Force"):
+            self.wizard.start("a", self.pem)
+        self.wizard.start("a", self.pem, force_local_tls=True)
+        self.assertIsNone(self.core.state["pending"]["error"])
+
     def test_transport_real_websocket_envelope_no_remote_access(self):
         received = []
         def mock_peer(ws):
