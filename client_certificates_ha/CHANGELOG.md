@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- Use an authenticated short-lived download step for Android Companion and browsers.
+- Delete individual issuance records from the app inventory without revoking the issued certificate.
+- Offer encrypted bundle retention on new issuances, selected by default and removable before submitting.
+
 ## 0.1.1
 
 - Support stable Supervisor 2026.11.0 and later, retaining all Ingress authorization checks. Core 2026.12 remains required.

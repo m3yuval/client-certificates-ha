@@ -96,11 +96,25 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(urljoin(INGRESS_ROOT + "initialize", headers["Location"]), INGRESS_ROOT)
         return csrf
 
-    def issue(self, csrf):
-        return self.form("/issue", {
+    def issue(self, csrf, *, retain=False):
+        fields = {
             "csrf": csrf, "label": LABEL, "ca_password": CA_PASSWORD,
             "bundle_password": BUNDLE_PASSWORD, "confirm": BUNDLE_PASSWORD, "days": 7,
-        })
+        }
+        if retain:
+            fields["retain"] = "yes"
+        return self.form("/issue", fields)
+
+    def download_path(self, response, post_path="issue"):
+        code, headers, page = response
+        self.assertEqual(code, 200, page)
+        self.assertNotIn("Content-Disposition", headers)
+        self.assertIn("no-store", headers["Cache-Control"])
+        self.assertNotIn(CA_PASSWORD.encode(), page)
+        self.assertNotIn(BUNDLE_PASSWORD.encode(), page)
+        link = re.search(rb'href="(download/[a-f0-9]{48})"', page)[1].decode()
+        self.assertEqual(urljoin(INGRESS_ROOT + post_path, link), INGRESS_ROOT + link)
+        return "/" + link
 
     def test_direct_peer_and_untrusted_forwarding_denied(self):
         server = self.start_server(self.store, trusted_peer=web.SUPERVISOR_IP)
@@ -131,6 +145,7 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(urljoin(INGRESS_ROOT, link), INGRESS_ROOT + "ca.pem")
         self.assertIn(b'action="issue"', page)
         self.assertIn(b'action="backup"', page)
+        self.assertIn(b'name="retain" value="yes" checked', page)
         code, headers, pem = self.http("GET", "/ca.pem")
         self.assertEqual(code, 200)
         self.assertIn("attachment", headers["Content-Disposition"])
@@ -138,16 +153,18 @@ class IngressTest(unittest.TestCase):
 
         serials = []
         for _ in range(2):
-            code, headers, bundle = self.issue(csrf)
+            path = self.download_path(self.issue(csrf))
+            code, headers, bundle = self.http("GET", path)
             self.assertEqual(code, 200)
             self.assertIn("no-store", headers["Cache-Control"])
             self.assertEqual(headers["Content-Type"], "application/x-pkcs12")
-            self.assertRegex(headers["Content-Disposition"], r'attachment; filename="[A-Za-z0-9_-]+-certificate\.p12"')
+            self.assertRegex(headers["Content-Disposition"], r'attachment; filename="[A-Za-z0-9_-]+-[a-f0-9]{12}\.p12"')
             _, leaf, _ = pkcs12.load_key_and_certificates(bundle, BUNDLE_PASSWORD.encode())
             leaf.verify_directly_issued_by(ca)
             serials.append(leaf.serial_number)
 
         self.assertNotEqual(serials[0], serials[1])
+        self.assertFalse(any(row["retained"] for row in self.store.status()["devices"]))
         _, _, page = self.http("GET", "/")
         self.assertNotIn(LABEL.encode(), page)
         self.assertEqual(page.count(b"Sample tablet &lt;img&gt;"), 2)
@@ -156,12 +173,87 @@ class IngressTest(unittest.TestCase):
         self.assertNotIn(CA_PASSWORD.encode(), page)
         self.assertNotIn(BUNDLE_PASSWORD.encode(), page)
 
+    def test_attachment_handoff_requires_same_admin_and_handles_webview_replay(self):
+        csrf = self.initialize()
+        self.assertEqual(self.http("GET", "/issue")[0], 404)
+        path = self.download_path(self.issue(csrf))
+        self.assertEqual(self.http("GET", path, headers={})[0], 403)
+        self.assertEqual(self.http("GET", path, headers=NON_ADMIN)[0], 403)
+        self.assertEqual(self.http("GET", path, headers=ADMIN_2)[0], 404)
+        self.assertEqual(self.http("GET", path, headers={**ADMIN, "Sec-Fetch-Site": "cross-site"})[0], 403)
+        code, headers, head_body = self.http("HEAD", path)
+        self.assertEqual((code, head_body), (200, b""))
+        self.assertGreater(int(headers["Content-Length"]), 0)
+        copies = []
+        for _ in range(web.DOWNLOAD_READS):
+            code, _, bundle = self.http("GET", path)
+            self.assertEqual(code, 200)
+            copies.append(bundle)
+        self.assertEqual(len(set(copies)), 1)
+        self.assertEqual(self.http("GET", path)[0], 404)
+
+    def test_handoff_quota_applies_before_issuance_and_expires(self):
+        csrf = self.initialize()
+        with patch("client_certificates_ha.web.monotonic", return_value=1000):
+            paths = [self.download_path(self.issue(csrf)) for _ in range(web.DOWNLOAD_PER_USER)]
+            self.assertEqual(self.issue(csrf)[0], 429)
+            self.assertEqual(len(self.store.status()["devices"]), web.DOWNLOAD_PER_USER)
+            self.assertEqual(self.http("GET", paths[0])[0], 200)
+        with patch("client_certificates_ha.web.monotonic", return_value=1000 + web.DOWNLOAD_TTL + 1):
+            self.assertEqual(self.http("GET", paths[0])[0], 404)
+            self.assertEqual(self.issue(csrf)[0], 200)
+
+    def test_delete_confirmation_password_and_inventory_only(self):
+        csrf = self.initialize()
+        path = self.download_path(self.issue(csrf))
+        bundle = self.http("GET", path)[2]
+        _, cert, authorities = pkcs12.load_key_and_certificates(bundle, BUNDLE_PASSWORD.encode())
+        serial = format(cert.serial_number, "X")
+        action = f"/delete/{serial}"
+        self.assertEqual(self.http("GET", action, headers=NON_ADMIN)[0], 403)
+        code, _, confirmation = self.http("GET", action)
+        self.assertEqual(code, 200)
+        self.assertIn(b"does not revoke", confirmation)
+        self.assertIn(b"Sample tablet &lt;img&gt;", confirmation)
+        fields = {"csrf": csrf, "serial": serial, "ca_password": CA_PASSWORD, "confirm": "yes"}
+        self.assertEqual(self.form("/delete", {**fields, "csrf": "0" * 64})[0], 403)
+        self.assertEqual(self.form("/delete", {**fields, "confirm": "no"})[0], 400)
+        self.assertEqual(self.form("/delete", {**fields, "ca_password": "Synthetic wrong phrase"})[0], 400)
+        self.assertEqual(len(self.store.status()["devices"]), 1)
+        code, headers, _ = self.form("/delete", fields)
+        self.assertEqual(code, 303)
+        self.assertEqual(headers.get("Location"), "./")
+        self.assertEqual(self.store.status()["devices"], [])
+        self.assertEqual(self.http("GET", action)[0], 404)
+        cert.verify_directly_issued_by(authorities[0])
+
+    def test_opt_in_retained_bundle_redownload_is_identical(self):
+        csrf = self.initialize()
+        path = self.download_path(self.issue(csrf, retain=True))
+        original = self.http("GET", path)[2]
+        device = self.store.status()["devices"][0]
+        self.assertTrue(device["retained"])
+        route = f"/download-again/{device['serial']}"
+        code, _, page = self.http("GET", route)
+        self.assertEqual(code, 200)
+        self.assertIn(b"original bundle passphrase", page)
+        fields = {"csrf": csrf, "serial": device["serial"], "ca_password": CA_PASSWORD}
+        self.assertEqual(self.form("/download-again", fields, admin=ADMIN_2)[0], 403)
+        self.assertEqual(self.form("/download-again", {**fields, "ca_password": "Synthetic wrong phrase"})[0], 400)
+        next_path = self.download_path(self.form("/download-again", fields), post_path="download-again")
+        self.assertNotEqual(path, next_path)
+        self.assertEqual(self.http("GET", next_path)[2], original)
+        self.assertEqual(len(self.store.status()["devices"]), 1)
+        self.assertEqual(self.form("/delete", {**fields, "confirm": "yes"})[0], 303)
+        self.assertEqual(self.http("GET", route)[0], 404)
+
     def test_backup_export_and_upload_are_protected(self):
         csrf = self.initialize()
         self.assertEqual(self.form("/backup", {"csrf": "0" * 64})[0], 403)
         self.assertEqual(self.form("/backup", {"csrf": csrf}, admin=NON_ADMIN)[0], 403)
         self.assertEqual(self.issue(csrf)[0], 200)
-        code, headers, backup = self.form("/backup", {"csrf": csrf})
+        path = self.download_path(self.form("/backup", {"csrf": csrf}), post_path="backup")
+        code, headers, backup = self.http("GET", path)
         self.assertEqual(code, 200)
         self.assertIn("no-store", headers["Cache-Control"])
         self.assertNotIn(b"PRIVATE KEY", backup)

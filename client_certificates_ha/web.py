@@ -11,15 +11,17 @@ import logging
 import os
 import re
 import secrets
-from datetime import UTC, datetime
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from email import policy
 from email.parser import BytesParser
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread, Timer
+from time import monotonic
 from urllib.parse import parse_qs
 
 from .alerts import expiry_band, run_checks
@@ -34,17 +36,28 @@ LOG = logging.getLogger(__name__)
 ADMIN_GROUP = "system-admin"
 USER_ID = re.compile(r"[0-9a-f]{32}")
 DECIMAL = re.compile(r"[0-9]{1,10}")
+DELETE_PATH = re.compile(r"/delete/([1-9A-F][0-9A-F]{0,39})")
+REDOWNLOAD_PATH = re.compile(r"/download-again/([1-9A-F][0-9A-F]{0,39})")
+DOWNLOAD_PATH = re.compile(r"/download/([0-9a-f]{48})")
+DOWNLOAD_TTL = 120
+DOWNLOAD_READS = 4
+DOWNLOAD_PER_USER = 2
+DOWNLOAD_MAX_PENDING = 8
 POST_FIELDS = {
     "/initialize": {"csrf", "ca_password", "confirm"},
     "/issue": {"csrf", "label", "ca_password", "bundle_password", "confirm", "days"},
     "/backup": {"csrf"},
     "/restore": {"csrf", "ca_password", "backup"},
+    "/delete": {"csrf", "ca_password", "serial", "confirm"},
+    "/download-again": {"csrf", "ca_password", "serial"},
 }
 FORM_ERRORS = {
     "/initialize": "Couldn't create the CA. Check the passphrase or whether a CA already exists.",
     "/issue": "Couldn't issue the client certificate. Check the CA passphrase, device label, and requested validity.",
     "/backup": "Couldn't export an encrypted backup. Check that the CA is initialized.",
     "/restore": "Couldn't restore the backup. Check the file and its CA passphrase. Restore requires an empty store.",
+    "/delete": "Couldn't delete the inventory record. Check the CA passphrase and that the record still exists.",
+    "/download-again": "Couldn't unlock a saved bundle. Check the CA passphrase and that an encrypted copy was kept.",
 }
 CSS = """
 :root{color-scheme:light dark;font:16px system-ui,sans-serif}
@@ -72,6 +85,76 @@ class FormError(ValueError):
 
 class PayloadTooLarge(FormError):
     pass
+
+
+class DownloadCapacity(FormError):
+    pass
+
+
+@dataclass
+class PendingDownload:
+    owner: str
+    deadline: float
+    timer: Timer
+    payload: tuple[bytes, str, str] | None = None
+    reads: int = 0
+
+
+class DownloadHandoffs:
+    """Brief nonpersistent handoff for Android WebView's separate native GET."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._pending: dict[str, PendingDownload] = {}
+
+    def reserve(self, owner: str) -> str:
+        with self._lock:
+            for handle, item in list(self._pending.items()):
+                if item.deadline <= monotonic():
+                    self._remove(handle)
+            if (len(self._pending) >= DOWNLOAD_MAX_PENDING
+                or sum(item.owner == owner for item in self._pending.values()) >= DOWNLOAD_PER_USER):
+                raise DownloadCapacity("Too many pending downloads. Wait for a previous link to expire and try again.")
+            handle = secrets.token_hex(24)
+            timer = Timer(DOWNLOAD_TTL, self.cancel, args=(handle,))
+            timer.daemon = True
+            self._pending[handle] = PendingDownload(owner, monotonic() + DOWNLOAD_TTL, timer)
+            timer.start()
+            return handle
+
+    def publish(self, handle: str, body: bytes, media: str, filename: str) -> None:
+        with self._lock:
+            item = self._pending.get(handle)
+            if item is None or item.deadline <= monotonic() or len(body) > MAX_BACKUP:
+                raise DownloadCapacity("The file could not be kept for download. Return to the inventory before retrying.")
+            item.payload = (body, media, filename)
+
+    def get(self, handle: str, owner: str, *, head_only: bool = False) -> tuple[bytes, str, str] | None:
+        with self._lock:
+            item = self._pending.get(handle)
+            if item is None or item.owner != owner or item.payload is None:
+                return None
+            if item.deadline <= monotonic():
+                self._remove(handle)
+                return None
+            if not head_only:
+                item.reads += 1
+                if item.reads >= DOWNLOAD_READS:
+                    self._remove(handle)
+            return item.payload
+
+    def _remove(self, handle: str) -> None:
+        if item := self._pending.pop(handle, None):
+            item.timer.cancel()
+
+    def cancel(self, handle: str) -> None:
+        with self._lock:
+            self._remove(handle)
+
+    def close(self) -> None:
+        with self._lock:
+            for handle in list(self._pending):
+                self._remove(handle)
 
 
 def _password(name: str, label: str, *, new: bool = False) -> str:
@@ -132,7 +215,12 @@ class IngressServer(ThreadingHTTPServer):
         self.trusted_peer = trusted_peer
         self.csrf_key = secrets.token_bytes(32)
         self._workers = BoundedSemaphore(8)
+        self.downloads = DownloadHandoffs()
         super().__init__(address, IngressHandler)
+
+    def server_close(self):
+        self.downloads.close()
+        super().server_close()
 
     def process_request(self, request, client_address):
         if not self._workers.acquire(blocking=False):
@@ -235,6 +323,12 @@ class IngressHandler(BaseHTTPRequestHandler):
             elif self.path == "/ca.pem":
                 self._respond(200, self.server.store.ca_pem(), content_type="application/x-pem-file",
                               filename="client-ca.pem")
+            elif match := DOWNLOAD_PATH.fullmatch(self.path):
+                self._send_download(user_id, match[1])
+            elif match := DELETE_PATH.fullmatch(self.path):
+                self._record_form(user_id, match[1], delete=True)
+            elif match := REDOWNLOAD_PATH.fullmatch(self.path):
+                self._record_form(user_id, match[1], delete=False)
             else:
                 self._respond(404, b"Not found.\n")
         except ValueError:
@@ -242,6 +336,59 @@ class IngressHandler(BaseHTTPRequestHandler):
         except OSError:
             LOG.error("Certificate store could not be read")
             self._respond(500, b"Certificate store unavailable.\n")
+
+    def do_HEAD(self):
+        if (user_id := self._authorize()) is None:
+            return
+        if match := DOWNLOAD_PATH.fullmatch(self.path):
+            self._send_download(user_id, match[1])
+        else:
+            self._respond(404, b"Not found.\n")
+
+    def _send_download(self, user_id: str, handle: str) -> None:
+        # Native DownloadManager requests may omit fetch metadata. They must
+        # still arrive via the same logged-in HA admin, enforced in _authorize.
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site") or []
+        if fetch_sites and fetch_sites != ["same-origin"]:
+            self._respond(403, b"Cross-origin download rejected.\n")
+            return
+        payload = self.server.downloads.get(handle, user_id, head_only=self.command == "HEAD")
+        if payload is None:
+            self._respond(404, b"Download unavailable. Return to Client Certificates to request another.\n")
+            return
+        body, media, filename = payload
+        self._respond(200, body, content_type=media, filename=filename)
+
+    def _record_form(self, user_id: str, serial: str, *, delete: bool) -> None:
+        record = next((item for item in self.server.store.status()["devices"] if item["serial"] == serial), None)
+        if record is None or not (delete or record.get("retained", False)):
+            self._respond(404, b"Certificate record not found.\n")
+            return
+        csrf = self.server.csrf_token(user_id)
+        shared_fields = f"""
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="hidden" name="serial" value="{serial}">
+{_password('ca_password', 'CA passphrase')}"""
+        if delete:
+            html = _page("Delete inventory record", f"""
+<p>Delete the local record for <strong>{escape(record['label'])}</strong>, serial <code>{serial}</code>?</p>
+<p><strong>This does not revoke or disable the certificate.</strong> Existing copies may still be accepted.
+The record and any saved bundle are removed from the current inventory. Expiry alerts stop tracking it.
+Older backups may still contain both.</p>
+<form method="post" action="../delete">
+{shared_fields}
+<label><span><input type="checkbox" name="confirm" value="yes" required>
+I understand this deletes only the local record and does not revoke the certificate.</span></label>
+<button type="submit">Delete certificate record</button>
+</form><p><a href="../">Cancel and return to inventory</a></p>""")
+        else:
+            html = _page("Download saved client certificate", f"""
+<p>Retrieve the original encrypted bundle for <strong>{escape(record['label'])}</strong>, serial <code>{serial}</code>.</p>
+<p>The CA passphrase unlocks the saved copy; the original bundle passphrase is still needed to import it.</p>
+<form method="post" action="../download-again">
+{shared_fields}<button type="submit">Unlock saved bundle</button>
+</form><p><a href="../">Cancel and return to inventory</a></p>""")
+        self._respond(200, html.encode(), content_type="text/html; charset=utf-8")
 
     def _fields(self, path: str) -> dict[str, str | bytes]:
         header = self._header("Content-Length")
@@ -267,7 +414,8 @@ class IngressHandler(BaseHTTPRequestHandler):
             if any(len(values) != 1 for values in parsed.values()):
                 raise FormError("Duplicate field.")
             fields = {key: values[0] for key, values in parsed.items()}
-        if fields.keys() != POST_FIELDS[path]:
+        expected_fields = POST_FIELDS[path]
+        if fields.keys() != expected_fields and (path != "/issue" or fields.keys() != (expected_fields | {"retain"})):
             raise FormError("Invalid form fields.")
         return fields
 
@@ -289,7 +437,9 @@ class IngressHandler(BaseHTTPRequestHandler):
             ):
                 self._respond(403, b"Form expired. Open Client Certificates again and retry.\n")
                 return
-            self._apply(fields)
+            self._apply(fields, user_id)
+        except DownloadCapacity as error:
+            self._form_error(user_id, str(error), 429)
         except PayloadTooLarge as error:
             self._form_error(user_id, str(error), 413)
         except FormError as error:
@@ -306,7 +456,7 @@ class IngressHandler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             self._respond(code, message.encode())
 
-    def _apply(self, fields: dict[str, str | bytes]) -> None:
+    def _apply(self, fields: dict[str, str | bytes], user_id: str) -> None:
         store = self.server.store
         if self.path == "/initialize":
             password = _text(fields["ca_password"])
@@ -322,18 +472,55 @@ class IngressHandler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[0-9]{1,3}", raw_days) or not 1 <= int(raw_days) <= 365:
                 raise FormError("Validity must be 1–365 days.")
             label = _text(fields["label"])
-            bundle = store.issue(label, _text(fields["ca_password"]), bundle_password, days=int(raw_days))
+            ca_password = _text(fields["ca_password"])
+            if fields.get("retain", "yes") != "yes":
+                raise FormError("Invalid encrypted copy option.")
             slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", label).strip("-_")[:40]
-            self._respond(200, bundle, content_type="application/x-pkcs12",
-                          filename=f"{slug or 'client'}-certificate.p12")
+            filename = f"{slug or 'client'}-{secrets.token_hex(6)}.p12"
+            self._prepare_download(
+                user_id, lambda: store.issue(label, ca_password, bundle_password, days=int(raw_days), retain="retain" in fields),
+                "application/x-pkcs12", filename, "Download client certificate (.p12)",
+            )
         elif self.path == "/backup":
-            self._respond(200, store.export_backup(), content_type="application/octet-stream",
-                          filename="client-ca.backup")
+            self._prepare_download(
+                user_id, store.export_backup, "application/octet-stream",
+                f"client-ca-{secrets.token_hex(6)}.backup", "Download encrypted CA backup",
+            )
         elif self.path == "/restore":
             backup = fields["backup"]
             assert isinstance(backup, bytes)
             store.restore_backup(backup, _text(fields["ca_password"]))
             self._respond(303, b"", location="./")
+        elif self.path == "/delete":
+            if fields["confirm"] != "yes":
+                raise FormError("Confirm that you want to delete only the local inventory record.")
+            store.delete(_text(fields["serial"]), _text(fields["ca_password"]))
+            self._respond(303, b"", location="./")
+        elif self.path == "/download-again":
+            serial, password = _text(fields["serial"]), _text(fields["ca_password"])
+            self._prepare_download(
+                user_id, lambda: store.download(serial, password), "application/x-pkcs12",
+                f"client-{secrets.token_hex(6)}.p12", "Download original client certificate (.p12)",
+            )
+
+    def _prepare_download(self, user_id: str, produce: Callable[[], bytes], media: str, filename: str,
+                          label: str) -> None:
+        # Check capacity before issuing: if full, don't mint a certificate the
+        # caller could never recover. Authenticated read attempts are bounded
+        # rather than one-time to accommodate WebView then DownloadManager.
+        queue = self.server.downloads
+        handle = queue.reserve(user_id)
+        try:
+            queue.publish(handle, produce(), media, filename)
+        except BaseException:
+            queue.cancel(handle)
+            raise
+        html = _page("Download ready", f"""
+<p><a href="download/{handle}">{escape(label)}</a></p>
+<p>The download is held in memory for up to two minutes. It requires the same signed-in Home Assistant administrator.
+Keep this page open until the file is saved.</p>
+<p><a href="./">Return to certificate inventory</a></p>""")
+        self._respond(200, html.encode(), content_type="text/html; charset=utf-8")
 
 
 def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str) -> str:
@@ -345,7 +532,7 @@ def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str
     ca = snapshot["ca"]
     if ca:
         now = datetime.now(UTC)
-        rows = ["<tr><td colspan=\"5\">No client certificates yet.</td></tr>"]
+        rows = ["<tr><td colspan=\"7\">No client certificates yet.</td></tr>"]
         if snapshot["devices"]:
             rows = []
             seen = set()
@@ -355,7 +542,11 @@ def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str
                 generation = "Earlier issuance" if label in seen else "Latest issued"
                 seen.add(label)
                 values = (label, device["serial"], device["expires"], band.capitalize(), generation)
-                rows.append("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in values) + "</tr>")
+                serial = escape(device["serial"], quote=True)
+                delete = f'<td><a href="delete/{serial}">Delete record</a></td>'
+                redownload = f'<a href="download-again/{serial}">Download again</a>' if device.get("retained") else "Not kept"
+                rows.append("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in values)
+                            + f"<td>{redownload}</td>" + delete + "</tr>")
         ca_state = escape((expiry_band(ca["expires"], now) or "Valid").capitalize())
         contents = f"""
 <section>
@@ -363,22 +554,23 @@ def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str
 <p>Expires: {escape(ca["expires"])} ({ca_state})</p>
 <p>SHA-256 fingerprint: <code>{escape(ca["fingerprint"])}</code></p>
 <p><a href="ca.pem">Download public CA certificate (PEM)</a></p>
-<form method="post" action="backup">{hidden}<button type="submit">Download encrypted CA backup</button></form>
+<form method="post" action="backup">{hidden}<button type="submit">Prepare encrypted CA backup</button></form>
 <p>Keep the backup offline and the CA passphrase separately. If you lose that passphrase,
 you cannot restore this backup or issue more certificates from this CA.</p>
 </section>
 <section>
 <h2>Client certificates</h2>
 <table><thead><tr><th scope="col">Device</th><th scope="col">Serial</th><th scope="col">Expires (UTC)</th>
-<th scope="col">Expiry status</th><th scope="col">Issuance</th></tr></thead><tbody>{''.join(rows)}</tbody></table>
+<th scope="col">Expiry status</th><th scope="col">Issuance</th><th scope="col">Saved bundle</th><th scope="col">Action</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table>
 <p>The inventory shows issuances, not which certificate is installed or accepted by a verifier.</p>
 </section>
 <section>
 <h2>Issue or renew a client certificate</h2>
 <p>Use the same device label to renew. Both issuances remain in the inventory.
 Renewal does not revoke the previous certificate, which may remain valid until it expires.
-The new private key is available only in this download. Use a different passphrase from the CA.
-Refresh this page afterward to update the inventory.</p>
+After issuance, tap the download link promptly. The private key cannot be downloaded later unless you save an encrypted copy.
+Use a different passphrase from the CA.</p>
 <form method="post" action="issue">
 {hidden}
 <label>Device label<input name="label" maxlength="64" required></label>
@@ -386,7 +578,10 @@ Refresh this page afterward to update the inventory.</p>
 {_password("ca_password", "CA passphrase")}
 {_password("bundle_password", "New bundle passphrase", new=True)}
 {_password("confirm", "Confirm bundle passphrase", new=True)}
-<button type="submit">Issue and download .p12</button>
+<label><span><input type="checkbox" name="retain" value="yes" checked> Keep an encrypted copy to allow future re-download</span></label>
+<p>A saved bundle includes a private key and will be included in encrypted backups.
+Uncheck this to issue without saving a copy. Previously issued bundles cannot be recovered if no copy was saved.</p>
+<button type="submit">Issue certificate</button>
 </form>
 </section>"""
     else:
@@ -412,13 +607,19 @@ you will need it to issue certificates or restore an encrypted CA backup.</p>
 <button type="submit">Restore CA</button>
 </form>
 </section>"""
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Client Certificates</title><style>{CSS}</style></head>
-<body><main><h1>Client Certificates</h1>
+    return _page("Client Certificates", f"""
 <p>Manage a local certificate authority and client certificates. This app does not configure a verifier or change access policy.</p>
 <p>Expiry notifications: {notices}.</p>
-{error}{contents}</main></body></html>"""
+{error}{contents}""")
+
+
+def _page(title: str, content: str) -> str:
+    title = escape(title)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title><style>{CSS}</style></head>
+<body><main><h1>{title}</h1>
+{content}</main></body></html>"""
 
 
 def _notification_option(options_path: Path) -> bool:

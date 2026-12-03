@@ -1,4 +1,5 @@
 """Tests use only ephemeral directories and synthetic identities/passphrases."""
+import base64
 import json
 import stat
 import tempfile
@@ -61,7 +62,9 @@ class PkiTests(unittest.TestCase):
         self.assertEqual(leaf.not_valid_after_utc, NOW + timedelta(days=31))
         row, = pki.Store(self.store.root).status()["devices"]
         self.assertEqual(row, {"serial": format(leaf.serial_number, "X"), "label": "Test Device",
-                               "expires": leaf.not_valid_after_utc.isoformat()})
+                               "expires": leaf.not_valid_after_utc.isoformat(), "retained": False})
+        with self.assertRaisesRegex(ValueError, "No retained bundle"):
+            self.store.download(row["serial"], CA)
         files = list(self.store.root.iterdir())
         self.assertEqual({f.name for f in files}, {".lock", "state.json"})
         state = self.store.path.read_bytes()
@@ -73,6 +76,75 @@ class PkiTests(unittest.TestCase):
         ca_key = serialization.load_pem_private_key(plain["key"].encode(), None)
         self.assertEqual(ca_key.public_key().public_numbers(), ca.public_key().public_numbers())
         self.assertNotEqual(ca_key.public_key().public_numbers(), key.public_key().public_numbers())
+
+    def test_retained_bundle_exact_after_restart_and_restore(self):
+        bundle = self.store.issue("Saved Device", CA, DEVICE, retain=True)
+        reopened = pki.Store(self.store.root)
+        row, = reopened.status()["devices"]
+        self.assertIs(row["retained"], True)
+        with self.assertRaises(ValueError):
+            reopened.download(row["serial"], "wrong-ca-passphrase")
+        backup = reopened.export_backup()
+        state = reopened.path.read_bytes()
+        self.assertEqual(reopened.download(row["serial"], CA), bundle)
+        self.assertEqual(reopened.path.read_bytes(), state)
+        restored = pki.Store(self.directory / "new")
+        restored.restore_backup(backup, CA)
+        self.assertEqual(restored.download(row["serial"], CA), bundle)
+        with self.assertRaises(ValueError):
+            pkcs12.load_key_and_certificates(bundle, CA.encode())
+        key, _, _ = pkcs12.load_key_and_certificates(bundle, DEVICE.encode())
+        private = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption())
+        for payload in [backup, state]:
+            for secret in [CA.encode(), DEVICE.encode(), bundle, base64.b64encode(bundle),
+                           private, base64.b64encode(private), b"PRIVATE KEY"]:
+                self.assertNotIn(secret, payload)
+
+    def test_retained_bundle_limit_leaves_state_unchanged(self):
+        self.store.issue("Saved", CA, DEVICE, retain=True)
+        original = self.store.path.read_bytes()
+        with patch.object(pki, "MAX_RETAINED_BUNDLES", 1):
+            with self.assertRaisesRegex(ValueError, "storage is full"):
+                self.store.issue("Another", CA, DEVICE, retain=True)
+            self.assertEqual(self.store.path.read_bytes(), original)
+            self.store.issue("Not saved", CA, DEVICE)
+        saved, not_saved = self.store.status()["devices"]
+        self.assertIs(saved["retained"], True)
+        self.assertIs(not_saved["retained"], False)
+
+    def test_legacy_backup_restores_without_retained_bundles(self):
+        self.store.issue("Legacy", CA, DEVICE)
+        snapshot = self.store.export_backup()
+        legacy = pki._open(snapshot, CA.encode())
+        self.assertNotIn("bundles", legacy)
+        for record in legacy["devices"]:
+            self.assertNotIn("retained", record)
+        restored = pki.Store(self.directory / "legacy-restore")
+        restored.restore_backup(snapshot, CA)
+        row, = restored.status()["devices"]
+        self.assertIs(row["retained"], False)
+        with self.assertRaisesRegex(ValueError, "No retained bundle"):
+            restored.download(row["serial"], CA)
+        retained = restored.issue("New", CA, DEVICE, retain=True)
+        _, new = restored.status()["devices"]
+        self.assertEqual(restored.download(new["serial"], CA), retained)
+
+    def test_rejects_bad_retention_choice(self):
+        for choice in ["false", 0, None]:
+            with self.subTest(choice=choice), self.assertRaises(ValueError):
+                self.store.issue("Fixture", CA, DEVICE, retain=choice)
+        self.assertEqual(self.store.status()["devices"], [])
+
+    def test_restore_rejects_inconsistent_retention_metadata(self):
+        self.store.issue("Fixture", CA, DEVICE, retain=True)
+        snapshot = pki._open(self.store.export_backup(), CA.encode())
+        blank = pki.Store(self.directory / "invalid")
+        serial, = snapshot["bundles"]
+        for bundles in [{}, {serial: "not valid base64"}]:
+            with self.subTest(bundles=bundles), self.assertRaises(ValueError):
+                blank.restore_backup(pki._seal({**snapshot, "bundles": bundles}, CA.encode()), CA)
+            self.assertIsNone(blank.status()["ca"])
 
     def test_bad_inputs_leave_inventory_unchanged(self):
         for args in [("", CA, DEVICE), (" leading space", CA, DEVICE), ("x\n", CA, DEVICE),
@@ -106,6 +178,55 @@ class PkiTests(unittest.TestCase):
             self.store.issue("Expired", CA, DEVICE, days=1)
         with self.assertRaises(ValueError):
             pki.Store(self.directory / "empty").restore_backup(self.store.export_backup(), CA)
+
+    def test_delete_removes_exact_record_and_leaves_certificate_intact(self):
+        first_bundle = self.store.issue("Repeated label", CA, DEVICE, retain=True)
+        second_bundle = self.store.issue("Repeated label", CA, DEVICE, retain=True)
+        old_status = self.store.status()
+        first, second = old_status["devices"]
+        older_backup = self.store.export_backup()
+        ca_pem = self.store.ca_pem()
+
+        self.store.delete(first["serial"], CA)
+        reopened = pki.Store(self.store.root)
+        self.assertEqual(reopened.status(), {"ca": old_status["ca"], "devices": [second]})
+        self.assertEqual(reopened.ca_pem(), ca_pem)
+        self.assertNotIn(first["serial"].encode(), reopened.path.read_bytes())
+        with self.assertRaisesRegex(ValueError, "No retained bundle"):
+            reopened.download(first["serial"], CA)
+        self.assertEqual(reopened.download(second["serial"], CA), second_bundle)
+
+        new_copy = pki.Store(self.directory / "new-copy")
+        new_copy.restore_backup(reopened.export_backup(), CA)
+        self.assertEqual(new_copy.status(), reopened.status())
+        with self.assertRaisesRegex(ValueError, "No retained bundle"):
+            new_copy.download(first["serial"], CA)
+        old_copy = pki.Store(self.directory / "old-copy")
+        old_copy.restore_backup(older_backup, CA)
+        self.assertEqual(old_copy.status(), old_status)
+        self.assertEqual(old_copy.download(first["serial"], CA), first_bundle)
+        _, leaf, _ = pkcs12.load_key_and_certificates(first_bundle, DEVICE.encode())
+        leaf.verify_directly_issued_by(x509.load_pem_x509_certificate(reopened.ca_pem()))
+        reopened.delete(second["serial"], CA)
+        self.assertNotIn("bundles", pki._open(reopened.export_backup(), CA.encode()))
+
+    def test_delete_rejects_invalid_serial_or_password_without_change(self):
+        self.store.issue("Keep", CA, DEVICE)
+        serial = self.store.status()["devices"][0]["serial"]
+        original = self.store.path.read_bytes()
+        for args in [("0"+serial, CA), ("a", CA), ("", CA), (" " + serial, CA),
+                     (1234, CA), ("F"*40, CA), ("A" if serial != "A" else "B", CA),
+                     (serial, "wrong-ca-passphrase")]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.store.delete(*args)
+            self.assertEqual(self.store.path.read_bytes(), original)
+
+    def test_delete_allows_cleanup_after_ca_expiry(self):
+        self.store.issue("Old device", CA, DEVICE)
+        initial = self.store.status()
+        self.clock.return_value = NOW + timedelta(days=3650)
+        self.store.delete(initial["devices"][0]["serial"], CA)
+        self.assertEqual(self.store.status(), {"ca": initial["ca"], "devices": []})
 
     def test_backup_restore_and_tamper(self):
         self.store.issue("Fixture Label", CA, DEVICE)
@@ -143,3 +264,5 @@ class PkiTests(unittest.TestCase):
         self.store.path.write_text(json.dumps(data))
         with self.assertRaises(ValueError):
             self.store.issue("Next", CA, DEVICE)
+        with self.assertRaisesRegex(ValueError, "Stored index does not match"):
+            self.store.delete("A", CA)

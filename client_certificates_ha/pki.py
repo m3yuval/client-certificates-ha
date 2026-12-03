@@ -1,10 +1,12 @@
 """Local, single-CA store. The locked index is public metadata (not encrypted).
 
 An authenticated, encrypted snapshot contains the CA signing key, certificate and
-issuance history. The original CA passphrase unlocks it; no separate backup
-password, escrow, or recovery path exists. Device keys only exist in memory and
-the returned encrypted PKCS#12. Restoring an old snapshot rolls back the index,
-not credentials already issued. The index isn't a certificate revocation list.
+device inventory. The original CA passphrase unlocks it; no separate backup
+password, escrow, or recovery path exists. By default no device key is retained.
+Opt-in PKCS#12 copies are included in the encrypted snapshot (including exports)
+and still require their original separate bundle passphrase to open. Deleting an
+index entry also removes its retained copy, but does not revoke the certificate
+or remove previously exported copies.
 The store expects an application-owned Linux directory, not a network share.
 """
 import base64
@@ -28,6 +30,8 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 MAGIC = b"HACERT-BACKUP\x01"
 MAX_BACKUP = 1024 * 1024
+MAX_RETAINED_BUNDLES = 32
+MAX_BUNDLE_BYTES = 16 * 1024
 UTC = timezone.utc
 
 
@@ -49,6 +53,22 @@ def _label(value):
             and value.isprintable() and len(value.encode("utf-8")) <= 64):
         raise ValueError("Use a printable device name of up to 64 UTF-8 bytes.")
     return value
+
+
+def _serial(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"(?:[1-9A-F][0-9A-F]{0,38}|[1-7][0-9A-F]{39})", value):
+        raise ValueError("Invalid certificate serial.")
+    return value
+
+
+def _decode_bundle(encoded):
+    if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_BUNDLE_BYTES + 2) // 3):
+        raise ValueError("Invalid retained bundle.")
+    bundle = base64.b64decode(encoded, validate=True)
+    if not 0 < len(bundle) <= MAX_BUNDLE_BYTES:
+        raise ValueError("Invalid retained bundle.")
+    return bundle
 
 
 def _json(data):
@@ -103,10 +123,11 @@ def _builder(subject, issuer, pub, issuer_pub, start, end, *, ca):
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_pub), False))
 
 
-def _validate(content):
+def _validate(content, *, require_current=True):
     """Accept only our single-key, self-signed P-256 client-CA snapshot format."""
     try:
-        if set(content) != {"cert", "key", "devices"}:
+        fields = {"cert", "key", "devices"}
+        if set(content) not in (fields, fields | {"bundles"}):
             raise ValueError
         cert = x509.load_pem_x509_certificate(content["cert"].encode("ascii"))
         key = ser.load_pem_private_key(content["key"].encode("ascii"), None)
@@ -122,20 +143,34 @@ def _validate(content):
                 and cert.extensions.get_extension_for_class(x509.KeyUsage).value == _usage(True)):
             raise ValueError
         cert.verify_directly_issued_by(cert)
-        if not cert.not_valid_before_utc <= _now() < cert.not_valid_after_utc:
+        if require_current and not cert.not_valid_before_utc <= _now() < cert.not_valid_after_utc:
             raise ValueError
         serials = set()
+        retained = set()
         if not isinstance(content["devices"], list):
             raise ValueError
         for record in content["devices"]:
-            if (set(record) != {"label", "serial", "expires"} or not _label(record["label"])
-                    or not re.fullmatch("[1-9A-F][0-9A-F]{0,39}", record["serial"])
-                    or record["serial"] in serials):
+            fields = {"label", "serial", "expires"}
+            if set(record) not in (fields, fields | {"retained"}):
+                raise ValueError
+            _label(record["label"])
+            serial = _serial(record["serial"])
+            if serial in serials:
                 raise ValueError
             end = datetime.fromisoformat(record["expires"])
             if not cert.not_valid_before_utc < end <= cert.not_valid_after_utc:
                 raise ValueError
-            serials.add(record["serial"])
+            serials.add(serial)
+            if "retained" in record:
+                if record["retained"] is not True:
+                    raise ValueError
+                retained.add(serial)
+        bundles = content.get("bundles", {})
+        if not (isinstance(bundles, dict) and len(bundles) <= MAX_RETAINED_BUNDLES
+                and bundles.keys() == retained):
+            raise ValueError
+        for encoded in bundles.values():
+            _decode_bundle(encoded)
         return cert, key
     except (AttributeError, KeyError, TypeError, ValueError, InvalidSignature,
             UnsupportedAlgorithm, x509.ExtensionNotFound, x509.DuplicateExtension):
@@ -163,6 +198,14 @@ class Store:
         except FileNotFoundError:
             raise ValueError("No CA configured.") from None
 
+    def _unlock(self, password, *, require_current=True):
+        state = self._read()
+        content = _open(base64.b64decode(state["backup"], validate=True), password)
+        ca, key = _validate(content, require_current=require_current)
+        if (content["cert"], content["devices"]) != (state["cert"], state["devices"]):
+            raise ValueError("Stored index does not match encrypted CA snapshot.")
+        return content, ca, key
+
     def _write(self, content, backup):
         public = {"cert": content["cert"], "devices": content["devices"],
                   "backup": base64.b64encode(backup).decode("ascii")}
@@ -189,7 +232,8 @@ class Store:
             cert = x509.load_pem_x509_certificate(state["cert"].encode("ascii"))
             fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
             return {"ca": {"expires": cert.not_valid_after_utc.isoformat(),
-                           "fingerprint": fingerprint}, "devices": state["devices"]}
+                           "fingerprint": fingerprint},
+                    "devices": [{"retained": False, **row} for row in state["devices"]]}
 
     def initialize(self, password: str) -> None:
         pw = _password(password)
@@ -211,19 +255,20 @@ class Store:
         with self._lock():
             return self._read()["cert"].encode("ascii")
 
-    def issue(self, label: str, ca_password: str, bundle_password: str, days: int = 365) -> bytes:
+    def issue(self, label: str, ca_password: str, bundle_password: str, days: int = 365,
+              *, retain: bool = False) -> bytes:
         label = _label(label)
         pw, bundle_pw = _password(ca_password), _password(bundle_password)
         if pw == bundle_pw:
             raise ValueError("Use a different passphrase for the device bundle.")
         if type(days) is not int or not 1 <= days <= 365:
             raise ValueError("Validity must be between 1 and 365 days.")
+        if type(retain) is not bool:
+            raise ValueError("Invalid retention choice.")
         with self._lock():
-            state = self._read()
-            content = _open(base64.b64decode(state["backup"], validate=True), pw)
-            ca, key = _validate(content)
-            if (content["cert"], content["devices"]) != (state["cert"], state["devices"]):
-                raise ValueError("Stored index does not match encrypted CA snapshot.")
+            content, ca, key = self._unlock(pw)
+            if retain and len(content.get("bundles", {})) >= MAX_RETAINED_BUNDLES:
+                raise ValueError("Retained bundle storage is full.")
             now = _now()
             end = now + timedelta(days=days)
             if end > ca.not_valid_after_utc:
@@ -238,9 +283,43 @@ class Store:
                 raise ValueError("Serial collision. Please retry.")
             bundle = pkcs12.serialize_key_and_certificates(
                 label.encode("utf-8"), device, leaf, [ca], ser.BestAvailableEncryption(bundle_pw))
-            content["devices"].append({"label": label, "serial": serial, "expires": end.isoformat()})
+            record = {"label": label, "serial": serial, "expires": end.isoformat()}
+            if retain:
+                if len(bundle) > MAX_BUNDLE_BYTES:
+                    raise ValueError("Bundle exceeds retained storage limit.")
+                content.setdefault("bundles", {})[serial] = base64.b64encode(bundle).decode("ascii")
+                record["retained"] = True
+            content["devices"].append(record)
             self._write(content, _seal(content, pw))
             return bundle
+
+    def download(self, serial: str, ca_password: str) -> bytes:
+        """Return the unchanged, still password-encrypted PKCS#12 for an opt-in entry."""
+        serial, pw = _serial(serial), _password(ca_password)
+        with self._lock():
+            content, _, _ = self._unlock(pw, require_current=False)
+            encoded = content.get("bundles", {}).get(serial)
+            if encoded is None:
+                raise ValueError("No retained bundle for that serial.")
+            return _decode_bundle(encoded)
+
+    def delete(self, serial: str, ca_password: str) -> None:
+        """Forget one inventory entry and its saved bundle without revoking the certificate."""
+        serial, pw = _serial(serial), _password(ca_password)
+        with self._lock():
+            # An expired CA cannot sign again, but remains usable for inventory cleanup.
+            content, _, _ = self._unlock(pw, require_current=False)
+            devices = content["devices"]
+            for index, record in enumerate(devices):
+                if record["serial"] == serial:
+                    del devices[index]
+                    if record.get("retained"):
+                        del content["bundles"][serial]
+                        if not content["bundles"]:
+                            del content["bundles"]
+                    self._write(content, _seal(content, pw))
+                    return
+            raise ValueError("No certificate record with that serial.")
 
     def export_backup(self) -> bytes:
         with self._lock():
