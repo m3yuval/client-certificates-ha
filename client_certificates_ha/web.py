@@ -291,11 +291,15 @@ class IngressServer(ThreadingHTTPServer):
         *,
         supported_supervisor: Callable[[], bool],
         notifications: bool = False,
+        daily_expiry_alerts: bool = True,
+        inventory_changed: Callable[[], None] = lambda: None,
         trusted_peer: str = SUPERVISOR_IP,
         link_setup: LinkSetup | None = None,
     ):
         self.store = store
         self.notifications = notifications
+        self.daily_expiry_alerts = daily_expiry_alerts
+        self.inventory_changed = inventory_changed
         self.link_setup = link_setup
         self.supported_supervisor = supported_supervisor
         # Constructor parameter allows loopback integration tests only. The
@@ -399,7 +403,7 @@ class IngressHandler(BaseHTTPRequestHandler):
 
     def _dashboard(self, user_id: str, message: str = "", code: int = 200) -> None:
         body = _dashboard_html(self.server.store.status(), self.server.csrf_token(user_id),
-                               self.server.notifications, message)
+                               self.server.notifications, message, daily_alerts=self.server.daily_expiry_alerts)
         self._respond(code, body.encode(), content_type="text/html; charset=utf-8")
 
     def do_GET(self):
@@ -605,7 +609,7 @@ I understand this deletes only the local record and does not revoke the certific
             slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", label).strip("-_")[:40]
             filename = f"{slug or 'client'}-{secrets.token_hex(6)}.p12"
             self._prepare_download(
-                user_id, lambda: store.issue(label, ca_password, bundle_password, days=int(raw_days), retain="retain" in fields),
+                user_id, lambda: self._issue_bundle(label, ca_password, bundle_password, int(raw_days), "retain" in fields),
                 "application/x-pkcs12", filename, "Download client certificate (.p12)",
             )
         elif self.path == "/backup":
@@ -617,11 +621,13 @@ I understand this deletes only the local record and does not revoke the certific
             backup = fields["backup"]
             assert isinstance(backup, bytes)
             store.restore_backup(backup, _text(fields["ca_password"]))
+            self.server.inventory_changed()
             self._respond(303, b"", location="./")
         elif self.path == "/delete":
             if fields["confirm"] != "yes":
                 raise FormError("Confirm that you want to delete only the local inventory record.")
             store.delete(_text(fields["serial"]), _text(fields["ca_password"]))
+            self.server.inventory_changed()
             self._respond(303, b"", location="./")
         elif self.path == "/download-again":
             serial, password = _text(fields["serial"]), _text(fields["ca_password"])
@@ -629,6 +635,11 @@ I understand this deletes only the local record and does not revoke the certific
                 user_id, lambda: store.download(serial, password), "application/x-pkcs12",
                 f"client-{secrets.token_hex(6)}.p12", "Download original client certificate (.p12)",
             )
+
+    def _issue_bundle(self, label: str, ca_password: str, bundle_password: str, days: int, retain: bool) -> bytes:
+        result = self.server.store.issue(label, ca_password, bundle_password, days=days, retain=retain)
+        self.server.inventory_changed()
+        return result
 
     def _prepare_download(self, user_id: str, produce: Callable[[], bytes], media: str, filename: str,
                           label: str) -> None:
@@ -720,12 +731,13 @@ allowed and blocked connections. The normal Home Assistant login is still requir
 </section>""")
 
 
-def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str) -> str:
+def _dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str, *, daily_alerts: bool = True) -> str:
     """Render local HTML; every dynamic value other than trusted markup is escaped."""
 
     hidden = f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">'
     error = f'<p class="status" role="alert">{escape(message)}</p>' if message else ""
-    notices = "On (checked hourly)" if notifications else "Off (enable in the app configuration)"
+    notices = "On" if notifications else "Off"
+    daily = "On: every day from 60 days before expiry until the record is deleted" if daily_alerts else "Off"
     ca = snapshot["ca"]
     if ca:
         now = datetime.now(UTC)
@@ -812,7 +824,8 @@ you will need it to issue certificates or restore an encrypted CA backup.</p>
 </section>"""
     return _page("Client Certificates", f"""
 <p>Manage a local certificate authority and client certificates. This app does not configure a verifier or change access policy.</p>
-<p>Expiry notifications: {notices}.</p>
+<p>Critical expiry reminders: {daily}.</p>
+<p>Optional expiry summary: {notices}.</p>
 {error}{contents}""")
 
 
@@ -826,17 +839,17 @@ def _page(title: str, content: str, *, script: str = "") -> str:
 {content}</main>{script_element}</body></html>"""
 
 
-def _notification_option(options_path: Path) -> bool:
+def _notification_options(options_path: Path) -> tuple[bool, bool]:
     try:
         with options_path.open(encoding="utf-8") as file:
             settings = json.load(file)
         if isinstance(settings, dict):
-            return settings.get("notifications") is True
+            return settings.get("notifications") is True, settings.get("daily_expiry_alerts", True) is True
     except FileNotFoundError:
-        return False
+        pass
     except (OSError, ValueError):
-        LOG.warning("Could not load app options; expiry notifications disabled")
-    return False
+        LOG.warning("Could not load notification options; using defaults")
+    return False, True
 
 
 def _supported_supervisor(token: str) -> bool:
@@ -870,18 +883,22 @@ def main() -> None:
     os.umask(0o077)
     data = Path("/data")
     store = Store(data / "pki")
-    enable_notifications = _notification_option(data / "options.json")
+    enable_notifications, daily_enabled = _notification_options(data / "options.json")
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     if not token:
         raise SystemExit("The Supervisor token is required to confirm secure Ingress support")
     stop = Event()
+    changed = Event()
+    expiry_state = data / "expiry-alert-state.json"
     with IngressServer(("0.0.0.0", 8099), store, notifications=enable_notifications,
+                       daily_expiry_alerts=daily_enabled, inventory_changed=changed.set,
                        supported_supervisor=lambda: _supported_supervisor(token),
                        link_setup=LinkSetup(CoreHTTP(token), Path("/ssl"))) as server:
-        if enable_notifications:
+        if enable_notifications or daily_enabled or (data / "expiry-daily-state.json").exists():
             Thread(
                 target=run_checks,
-                args=(store.status, data / "expiry-alert-state.json", token, stop),
+                args=(store.status, expiry_state, token, stop),
+                kwargs={"changed": changed, "summary": enable_notifications, "daily": daily_enabled},
                 name="certificate-expiry",
                 daemon=True,
             ).start()
@@ -892,6 +909,7 @@ def main() -> None:
             pass
         finally:
             stop.set()
+            changed.set()
 
 
 if __name__ == "__main__":

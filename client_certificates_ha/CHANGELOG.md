@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+- Show a daily critical Home Assistant reminder for each client certificate from 60 days before expiry until its record is deleted. This also covers expired and existing records.
+
 ## 0.1.7
 
 - Prepare PKCS#12 downloads in the authenticated page before saving, without a second HTTP download request from Android’s system download manager. Keep a direct browser fallback.

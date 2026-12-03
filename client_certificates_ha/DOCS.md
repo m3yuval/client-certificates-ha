@@ -12,3 +12,5 @@ If Android Companion cannot download a bundle, try issuing and downloading it
 in the same authenticated HTTPS session in Chrome.
 
 When Core serves HTTPS directly, the separate Force trial also requires client certificates on local HTTPS. Prepare a certified local admin browser and an independent recovery route before using it.
+
+**Daily critical expiry reminders** are enabled by default in Home Assistant. They begin 60 days before expiry and continue daily, even after expiry, until the certificate record is deleted. They are persistent Home Assistant notifications, not critical phone pushes.
