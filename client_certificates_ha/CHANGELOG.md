@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Show a compact UTC issuance date and time instead of generation labels; legacy records without an issuance time are marked as not recorded.
+
 ## 0.2.2
 
 - Move **Submit changes** to the bottom of the dashboard and remove its caption. The trust trial is unchanged.

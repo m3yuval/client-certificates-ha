@@ -1,10 +1,14 @@
 """Synthetic fixtures for the responsive inventory markup."""
 import re
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from client_certificates_ha import pki
 from client_certificates_ha.presentation import PRESENTATION_CSS, dashboard_html
 
 
@@ -38,7 +42,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(sum('>Rotate</a>' in expanded for _, expanded in folds), 1)
         self.assertIn('href="rotate/FF12"', html)
         self.assertIn(f'<time datetime="{self.expires}" title="{self.expires}">2099-12-31</time>', html)
-        self.assertIn(f'<p class="metadata">Earlier issuance · Shared CA<br>Serial <code>{serial}</code>', html)
+        self.assertIn(f'<p class="metadata">Issue date not recorded · Shared CA<br>Serial <code>{serial}</code>', html)
         self.assertIn("Rotation unavailable", html)
         self.assertIn(f'href="rename/{serial}"', html)
         self.assertIn(f'href="download-again/{serial}"', html)
@@ -49,6 +53,40 @@ class LayoutTests(unittest.TestCase):
         self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", PRESENTATION_CSS)
         ingress = "https://synthetic.example.invalid/api/hassio_ingress/example/"
         self.assertEqual(urljoin(ingress, f"rotate/{serial}"), ingress + f"rotate/{serial}")
+
+    def test_issue_dates_replace_name_based_labels_and_stay_inside_cards(self):
+        expiry = datetime.fromisoformat(self.expires)
+        records = []
+        for days, serial in [(45, "AA"), (46, "BB")]:
+            issued = expiry - timedelta(days=days)
+            key = ec.generate_private_key(ec.SECP256R1())
+            pub = key.public_key()
+            name = pki._device_ca_name(pub)
+            cert = pki._builder(name, name, pub, pub, issued - timedelta(minutes=5),
+                                expiry, ca=True).sign(key, hashes.SHA256())
+            records.append({"label": "Same name", "expires": self.expires, "serial": serial,
+                            "issuer_ca": cert.public_bytes(serialization.Encoding.PEM).decode()})
+        html = dashboard_html({"ca": self.ca, "devices": records}, "csrf", False, "")
+        self.assertIn('Issued <time datetime="2099-11-16T12:34:56+00:00">16/11/99 12:34 UTC</time>', html)
+        self.assertIn('Issued <time datetime="2099-11-15T12:34:56+00:00">15/11/99 12:34 UTC</time>', html)
+        self.assertNotIn("Latest issued", html)
+        self.assertNotIn("Earlier issuance", html)
+        self.assertNotIn("Issued <time", html.split('</summary>', 1)[0])
+
+    def test_inconsistent_issuer_expiry_does_not_invent_a_date(self):
+        expiry = datetime.fromisoformat(self.expires)
+        issued = expiry - timedelta(days=45)
+        key = ec.generate_private_key(ec.SECP256R1())
+        pub = key.public_key()
+        name = pki._device_ca_name(pub)
+        cert = pki._builder(name, name, pub, pub, issued - timedelta(minutes=5),
+                            expiry, ca=True).sign(key, hashes.SHA256())
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+        row = {"label": "Test", "serial": "AB", "expires": self.expires, "issuer_ca": pem}
+        self.assertEqual(pki.issued_at_for_display(row), issued)
+        self.assertIsNone(pki.issued_at_for_display({**row, "expires": (expiry + timedelta(days=1)).isoformat()}))
+        self.assertIsNone(pki.issued_at_for_display({**row, "issuer_ca": "invalid"}))
+        self.assertIsNone(pki.issued_at_for_display({"expires": self.expires}))
 
     def test_expiry_is_color_coded_and_visible_without_expanding(self):
         now = datetime(2027, 4, 1, tzinfo=UTC)

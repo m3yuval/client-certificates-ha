@@ -34,6 +34,7 @@ MAGIC = b"HACERT-BACKUP\x01"
 MAX_BACKUP = 1024 * 1024
 MAX_RETAINED_BUNDLES = 32
 MAX_BUNDLE_BYTES = 16 * 1024
+ISSUE_CLOCK_SKEW = timedelta(minutes=5)
 UTC = timezone.utc
 
 
@@ -158,6 +159,28 @@ def _validated_issuer(pem, expiry, primary):
             or expiry - issuer.not_valid_before_utc > timedelta(days=365, minutes=5)):
         raise ValueError
     return issuer
+
+
+def issued_at_for_display(record: dict) -> datetime | None:
+    """Recover local issuance metadata without unlocking or rewriting the vault.
+
+    For dedicated issuers, the app sets notBefore to issue time minus its
+    fixed clock-skew allowance, and notAfter to issue time plus whole days.
+    A shared issuer does not carry the issue time of an individual leaf.
+    """
+    pem = record.get("issuer_ca")
+    if not isinstance(pem, str) or not 0 < len(pem) <= 4096:
+        return None
+    try:
+        issuer = x509.load_pem_x509_certificate(pem.encode("ascii"))
+        issued_at = issuer.not_valid_before_utc + ISSUE_CLOCK_SKEW
+        expires = datetime.fromisoformat(record["expires"])
+        duration = expires - issued_at
+        if issuer.not_valid_after_utc == expires and duration == timedelta(days=duration.days) and 1 <= duration.days <= 365:
+            return issued_at
+    except (KeyError, OverflowError, TypeError, ValueError):
+        pass
+    return None
 
 
 def _validate(content):
@@ -378,7 +401,7 @@ class Store:
                 raise ValueError("Retained bundle storage is full.")
             now = _now()
             end = now + timedelta(days=days)
-            start = now - timedelta(minutes=5)
+            start = now - ISSUE_CLOCK_SKEW
             if not dedicated:
                 if not ca.not_valid_before_utc <= now < ca.not_valid_after_utc:
                     raise ValueError("The shared CA is not currently valid.")

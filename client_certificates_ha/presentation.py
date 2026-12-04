@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from html import escape
 
+from .pki import issued_at_for_display
+
 PRESENTATION_CSS = """
 :root{
   color-scheme:light dark;
@@ -144,13 +146,18 @@ def _expiry(raw: str, now: datetime) -> tuple[str, str, str]:
     return expires.date().isoformat(), "Valid", ""
 
 
-def _certificate(device: dict, now: datetime, generation: str) -> str:
+def _certificate(device: dict, now: datetime) -> str:
     raw_serial = device["serial"]
     serial = escape(raw_serial, quote=True)
     raw_expiry = escape(device["expires"], quote=True)
     date, status, tone = _expiry(device["expires"], now)
     managed = bool(device.get("issuer_ca"))
     kind = "Dedicated CA" if managed else "Shared CA"
+    issued = issued_at_for_display(device)
+    issued_label = (
+        f'Issued <time datetime="{issued.isoformat()}">{issued:%d/%m/%y %H:%M} UTC</time>'
+        if issued else "Issue date not recorded"
+    )
     pending_removal = bool(device.get("removal_pending"))
     if pending_removal:
         status, tone = "Pending removal", "warn"
@@ -187,7 +194,7 @@ def _certificate(device: dict, now: datetime, generation: str) -> str:
   <div class="cert-body">
   <p class="cert-facts">Expires <time datetime="{raw_expiry}" title="{raw_expiry}">{date}</time> (UTC)</p>
   {actions}
-  <p class="metadata">{generation} · {kind}<br>Serial <code>{serial}</code></p>
+  <p class="metadata">{issued_label} · {kind}<br>Serial <code>{serial}</code></p>
   </div>
 </details>
 </li>"""
@@ -268,13 +275,7 @@ def dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str,
         return notice + _empty_ca(hidden)
     now = datetime.now(UTC)
     devices = [device for device in snapshot["devices"] if not device.get("archived")]
-    seen = set()
-    cards = []
-    for device in reversed(devices):
-        label = device["label"]
-        generation = "Earlier issuance" if label in seen else "Latest issued"
-        seen.add(label)
-        cards.append(_certificate(device, now, generation))
+    cards = [_certificate(device, now) for device in reversed(devices)]
     inventory = (
         '<ul class="cert-list" role="list">' + "".join(cards) + '</ul>'
         if cards else '<p class="empty">No client certificates yet.</p>'

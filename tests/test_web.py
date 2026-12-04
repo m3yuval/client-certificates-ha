@@ -201,6 +201,7 @@ class IngressTest(unittest.TestCase):
         ca = x509.load_pem_x509_certificate(pem)
 
         serials = []
+        expected_issuance = []
         for _ in range(2):
             path = self.download_path(self.issue(csrf))
             code, headers, bundle = self.http("GET", path)
@@ -213,14 +214,21 @@ class IngressTest(unittest.TestCase):
             leaf.verify_directly_issued_by(chain[0])
             self.assertEqual(leaf.not_valid_after_utc, chain[0].not_valid_after_utc)
             serials.append(leaf.serial_number)
+            issued = leaf.not_valid_before_utc + timedelta(minutes=5)
+            expected_issuance.append(
+                f'Issued <time datetime="{issued.isoformat()}">{issued:%d/%m/%y %H:%M} UTC</time>'.encode()
+            )
 
         self.assertNotEqual(serials[0], serials[1])
         self.assertFalse(any(row["retained"] for row in self.store.status()["devices"]))
         _, _, page = self.http("GET", "/")
         self.assertNotIn(LABEL.encode(), page)
         self.assertEqual(page.count(b"Sample tablet &lt;img&gt;"), 2)
-        self.assertIn(b"Earlier issuance", page)
-        self.assertIn(b"Latest issued", page)
+        self.assertEqual(page.count(b"Issued <time"), 2)
+        for markup in expected_issuance:
+            self.assertIn(markup, page)
+        self.assertNotIn(b"Earlier issuance", page)
+        self.assertNotIn(b"Latest issued", page)
         self.assertNotIn(CA_PASSWORD.encode(), page)
         self.assertNotIn(BUNDLE_PASSWORD.encode(), page)
 
