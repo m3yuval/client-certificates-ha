@@ -152,7 +152,7 @@ def _certificate(device: dict, now: datetime) -> str:
     raw_expiry = escape(device["expires"], quote=True)
     date, status, tone = _expiry(device["expires"], now)
     managed = bool(device.get("issuer_ca"))
-    kind = "Dedicated CA" if managed else "Shared CA"
+    kind = "" if managed else " · Shared CA"
     issued = issued_at_for_display(device)
     issued_label = (
         f'Issued <time datetime="{issued.isoformat()}">{issued:%d/%m/%y %H:%M} UTC</time>'
@@ -194,7 +194,7 @@ def _certificate(device: dict, now: datetime) -> str:
   <div class="cert-body">
   <p class="cert-facts">Expires <time datetime="{raw_expiry}" title="{raw_expiry}">{date}</time> (UTC)</p>
   {actions}
-  <p class="metadata">{issued_label} · {kind}<br>Serial <code>{serial}</code></p>
+  <p class="metadata">{issued_label}{kind}<br>Serial <code>{serial}</code></p>
   </div>
 </details>
 </li>"""

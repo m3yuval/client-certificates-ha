@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4
+
+- Hide the redundant Dedicated CA label in certificate cards. Keep the shared-CA exception and revocation status visible.
+
 ## 0.2.3
 
 - Show a compact UTC issuance date and time instead of generation labels; legacy records without an issuance time are marked as not recorded.

@@ -71,7 +71,23 @@ class LayoutTests(unittest.TestCase):
         self.assertIn('Issued <time datetime="2099-11-15T12:34:56+00:00">15/11/99 12:34 UTC</time>', html)
         self.assertNotIn("Latest issued", html)
         self.assertNotIn("Earlier issuance", html)
+        self.assertNotIn("Dedicated CA", html)
+        self.assertNotIn(" · <br>", html)
         self.assertNotIn("Issued <time", html.split('</summary>', 1)[0])
+
+    def test_hiding_dedicated_ca_keeps_revocation_state_visible(self):
+        html = dashboard_html({
+            "ca": self.ca,
+            "devices": [
+                {"label": "Requested", "serial": "AA", "expires": self.expires,
+                 "issuer_ca": "fixture", "revocation_requested": True},
+                {"label": "Pending", "serial": "BB", "expires": self.expires,
+                 "issuer_ca": "fixture", "revocation_requested": True, "removal_pending": True},
+            ],
+        }, "test-csrf", False, "")
+        self.assertNotIn("Dedicated CA", html)
+        self.assertIn(" · revocation requested<br>", html)
+        self.assertIn(">Pending removal</span>", html)
 
     def test_inconsistent_issuer_expiry_does_not_invent_a_date(self):
         expiry = datetime.fromisoformat(self.expires)
