@@ -63,7 +63,7 @@ a,button,summary,input{touch-action:manipulation}
 .heading-row,.ca-top,.ca-actions,.settings-status{
   display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .65rem}
 .heading-row,.ca-top{justify-content:space-between}
-.submit-changes{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:.35rem 0 .8rem}
+.submit-changes{margin:.35rem 0 .8rem}
 .submit-changes .action{font-size:.95rem;padding-inline:.9rem}
 .ca-top h2{display:flex;align-items:center}
 .ca-top h2 .icon{width:1.25rem;height:1.25rem;color:var(--accent)}
@@ -282,14 +282,13 @@ def dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str,
     daily = "Daily expiry alerts on · from 60 days" if daily_alerts else "Daily expiry alerts off"
     summary = "Expiry summary on" if notifications else "Expiry summary off"
     return f"""{notice}
-<div class="submit-changes">
-<a class="action primary" href="trust-setup">Submit changes</a>
-<p class="caption">Apply certificate changes in a reversible trial.</p>
-</div>
 {_ca_card(ca, now, hidden)}
 <section class="inventory" aria-labelledby="inventory-heading">
 <div class="heading-row"><h2 id="inventory-heading">Client certificates</h2><span class="count">{len(devices)}</span></div>
 {inventory}
 </section>
 {_issue_form(hidden, opened=not devices or bool(message))}
-<div class="settings-status"><span>{daily}</span><span>·</span><span>{summary}</span></div>"""
+<div class="settings-status"><span>{daily}</span><span>·</span><span>{summary}</span></div>
+<footer class="submit-changes">
+<a class="action primary" href="trust-setup">Submit changes</a>
+</footer>"""

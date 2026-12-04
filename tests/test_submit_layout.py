@@ -17,12 +17,14 @@ class SubmitLayoutTests(unittest.TestCase):
     def cert(self, label, serial, **extra):
         return {"label": label, "serial": serial, "expires": self.expires, **extra}
 
-    def test_submit_is_the_first_relative_action_before_inventory_and_ca(self):
+    def test_submit_is_the_last_dashboard_action_without_caption(self):
         html = self.render(self.cert("Example", "AA"))
         action = 'class="action primary" href="trust-setup">Submit changes</a>'
         self.assertEqual(html.count(action), 1)
-        self.assertLess(html.index(action), html.index('class="ca-card"'))
-        self.assertLess(html.index(action), html.index('class="inventory"'))
+        for section in ("ca-card", "inventory", "issue-panel", "settings-status"):
+            self.assertLess(html.index(f'class="{section}"'), html.index(action))
+        self.assertTrue(html.strip().endswith(f'<footer class="submit-changes">\n<a {action}\n</footer>'))
+        self.assertNotIn("Apply certificate changes in a reversible trial.", html)
         self.assertNotIn('href="link-setup"', html)
         self.assertNotIn("Manage certificate trust", html)
         origin = "https://example.invalid/api/hassio_ingress/token/"
@@ -52,3 +54,4 @@ class SubmitLayoutTests(unittest.TestCase):
         self.assertIn('class="count">0</span>', html)
         self.assertIn("No client certificates yet.", html)
         self.assertIn("<details open>", html)
+        self.assertLess(html.index("No client certificates yet."), html.index(">Submit changes</a>"))

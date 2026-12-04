@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Move **Submit changes** to the bottom of the dashboard and remove its caption. The trust trial is unchanged.
+
 ## 0.2.1
 
 - Bring pending changes together under **Submit changes**, with Core's reversible trial.
