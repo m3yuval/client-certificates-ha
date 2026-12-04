@@ -19,7 +19,7 @@ class LayoutTests(unittest.TestCase):
             "ca": self.ca,
             "devices": [
                 {"label": "Demo <phone>", "serial": serial, "expires": self.expires, "retained": True},
-                {"label": "Demo <phone>", "serial": "FF12", "expires": self.expires, "retained": False},
+                {"label": "Demo <phone>", "serial": "FF12", "expires": self.expires, "retained": False, "issuer_ca": "fixture"},
             ],
         }, "test-csrf", False, "")
         self.assertIn('class="cert-list" role="list"', html)
@@ -35,10 +35,11 @@ class LayoutTests(unittest.TestCase):
             self.assertNotIn('href=', row)
             self.assertNotIn('<time', row)
             self.assertIn('<time', expanded)
-            self.assertIn('>Rotate</a>', expanded)
+        self.assertEqual(sum('>Rotate</a>' in expanded for _, expanded in folds), 1)
+        self.assertIn('href="rotate/FF12"', html)
         self.assertIn(f'<time datetime="{self.expires}" title="{self.expires}">2099-12-31</time>', html)
         self.assertIn(f'<p class="metadata">Earlier issuance · Shared CA<br>Serial <code>{serial}</code>', html)
-        self.assertIn(f'class="action primary" href="rotate/{serial}"', html)
+        self.assertIn("Rotation unavailable", html)
         self.assertIn(f'href="rename/{serial}"', html)
         self.assertIn(f'href="download-again/{serial}"', html)
         self.assertIn(f'href="delete/{serial}"', html)
@@ -78,7 +79,8 @@ class LayoutTests(unittest.TestCase):
         self.assertIn('<time datetime="2099-12-31T12:34:56+00:00">2099-12-31</time>', ca_header)
         self.assertIn('<details class="ca-details">', html)
         self.assertIn('<details open>', html)
-        self.assertIn('href="link-setup"', html)
+        self.assertIn('href="trust-setup"', html)
+        self.assertNotIn('href="link-setup"', html)
         self.assertIn('href="ca.pem"', html)
         self.assertIn('action="backup"', html)
         self.assertIn('action="issue"', html)

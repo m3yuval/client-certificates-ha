@@ -491,8 +491,25 @@ class LinkSetup:
         if self._legacy_retired(kind, existing, legacy_pem, keep_legacy):
             raise LinkSetupError("The legacy CA is retired in stable Link trust and will not be restored by this app.")
 
+    def confirmed_managed_bundle(self, legacy_pem: bytes, dedicated_pems: Iterable[bytes], *,
+                                 keep_legacy: bool) -> bytes | None:
+        """Prove this exact owned bundle is active and confirmed, not just pending."""
+        with self._lock:
+            state = self._state()
+            stable, pending = state["stable"], state["pending"]
+            if (state.get("active_config_type") != "stable" or stable.get("error") is not None
+                    or (pending is not None and pending.get("error") is None)):
+                return None
+            bundle = _managed_bundle(legacy_pem, dedicated_pems, keep_legacy)
+            target = self._managed_target(bundle)
+            if (stable.get(CA_PATH) != str(target) or stable.get(REQUIRE_REMOTE) is not True
+                    or not self._intact_managed(target, bundle)):
+                return None
+            return bundle
+
     def start_managed(self, owner: str, legacy_pem: bytes, dedicated_pems: Iterable[bytes], *,
-                      keep_legacy: bool = True, force_local_tls: bool = False) -> None:
+                      keep_legacy: bool = True, force_local_tls: bool = False,
+                      preserve_existing_legacy: bool = False) -> None:
         with self._lock:
             bundle = _managed_bundle(legacy_pem, dedicated_pems, keep_legacy)
             target = self._managed_target(bundle)
@@ -501,6 +518,10 @@ class LinkSetup:
             if state.get("active_config_type") != "stable" or state["stable"].get("error") is not None:
                 raise LinkSetupError("Core must be using its stable HTTP settings before starting a trial.")
             self._guard_owned_baseline(stable, legacy_pem, keep_legacy)
+            if preserve_existing_legacy:
+                _, existing = self._stable_trust(stable, legacy_pem)
+                if keep_legacy != (existing is not None and legacy_pem in existing):
+                    raise LinkSetupError("Existing Core trust changed. Refresh before submitting.")
             if _requires_local_override(stable) and not force_local_tls:
                 raise LinkSetupError("Core serves HTTPS directly. This also affects local access; use the separate Force trial form.")
             if force_local_tls and not _requires_local_override(stable):

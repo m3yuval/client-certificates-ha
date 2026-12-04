@@ -55,9 +55,9 @@ POST_FIELDS = {
     "/rotate": {"csrf", "serial", "ca_password", "bundle_password", "confirm", "days"},
     "/rename": {"csrf", "serial", "label", "ca_password"},
     "/revoke": {"csrf", "serial", "ca_password", "confirm"},
-    "/trust-start": {"csrf", "ca_password", "legacy", "confirm", "phrase"},
-    "/trust-keep": {"csrf", "ca_password", "legacy", "confirm"},
-    "/trust-revert": {"csrf", "ca_password", "legacy", "confirm"},
+    "/trust-start": {"csrf", "ca_password", "confirm", "phrase"},
+    "/trust-keep": {"csrf", "ca_password", "confirm"},
+    "/trust-revert": {"csrf", "ca_password", "confirm"},
     "/restore": {"csrf", "ca_password", "backup"},
     "/delete": {"csrf", "ca_password", "serial", "confirm"},
     "/download-again": {"csrf", "ca_password", "serial"},
@@ -67,7 +67,7 @@ POST_FIELDS = {
     "/link-revert": {"csrf", "confirm"},
 }
 TRUST_MUTATIONS = frozenset({"/initialize", "/issue", "/rotate", "/rename", "/restore", "/delete", "/revoke",
-                             "/trust-start", "/trust-keep", "/trust-revert",
+                             "/trust-start", "/trust-keep", "/trust-revert", "/download-again",
                              "/link-start", "/link-force", "/link-keep", "/link-revert"})
 FORM_ERRORS = {
     "/link-start": "Could not start the Link trial.",
@@ -233,6 +233,13 @@ class DownloadHandoffs:
     def cancel(self, handle: str) -> None:
         with self._lock:
             self._remove(handle)
+
+    def purge_certificate_handoffs(self) -> None:
+        # Invalidate certificate tickets without touching independent CA exports.
+        with self._lock:
+            for handle, item in list(self._pending.items()):
+                if item.payload is not None and item.payload[1] == "application/x-pkcs12":
+                    self._remove(handle)
 
     def close(self) -> None:
         with self._lock:
@@ -508,25 +515,26 @@ class IngressHandler(BaseHTTPRequestHandler):
         self._respond(code, body.encode(), content_type="text/html; charset=utf-8")
 
     def _trust_page(self, user_id: str, message: str = "", code: int = 200) -> None:
-        states = {}
+        state = "unavailable"
+        cleanup = False
         if not message and self.server.link_setup is not None:
             try:
                 store = self.server.store
-                legacy, pems = store.ca_pem(), _eligible_issuers(store.status())
+                snapshot, legacy = store.status(), store.ca_pem()
+                pems = _eligible_issuers(snapshot)
                 if not pems:
-                    message = "Issue and install at least one valid dedicated certificate before changing trust."
+                    message = "Keep at least one valid dedicated certificate before submitting changes."
                 else:
-                    phase = self.server.link_setup.legacy_trust_status(legacy)
-                    for keep_legacy in (True, False):
-                        if keep_legacy and phase == "retired":
-                            states[True] = "legacy_retired"
-                        else:
-                            states[keep_legacy] = self.server.link_setup.managed_status(
-                                user_id, legacy, pems, keep_legacy=keep_legacy
-                            )
+                    keep_legacy = self.server.link_setup.legacy_trust_status(legacy) == "included"
+                    state = self.server.link_setup.managed_status(
+                        user_id, legacy, pems, keep_legacy=keep_legacy
+                    )
+                    cleanup = state == "configured" and any(
+                        row.get("removal_pending") for row in snapshot["devices"]
+                    )
             except (LinkSetupError, ValueError, OSError) as exc:
                 message = str(exc) if isinstance(exc, LinkSetupError) else "The trust inventory or Core is unavailable."
-        markup = _trust_html(self.server.csrf_token(user_id), states, message)
+        markup = _trust_html(self.server.csrf_token(user_id), state, message, cleanup=cleanup)
         self._respond(code, markup.encode(), content_type="text/html; charset=utf-8")
 
     def do_HEAD(self):
@@ -563,12 +571,18 @@ class IngressHandler(BaseHTTPRequestHandler):
         )
         label = escape(row["label"], quote=True)
         ca = _password("ca_password", "CA passphrase")
+        if row.get("removal_pending") and action in {"rotate", "revoke", "rename"}:
+            self._respond(409, b"This certificate is already pending removal.\n")
+            return
         if action == "rotate":
+            if not row.get("issuer_ca"):
+                self._respond(409, b"Shared CA certificates cannot be replaced and revoked individually. Issue a new certificate instead.\n")
+                return
             title = "Rotate certificate"
             content = f"""
 <section>
 <p><strong>{label}</strong></p>
-<p>Creates a new certificate and private key with this name. Install and test the new one before removing the old record. The old certificate is not revoked.</p>
+<p>Creates a new certificate with the same name. Download and install it before using Submit changes. Test it during the trial. The old certificate and its saved copy are removed after you keep the change.</p>
 <form method="post" action="../rotate">{hidden}
 <label>Validity (days)<input name="days" type="number" min="1" max="365" value="365" required></label>
 {ca}{_password("bundle_password", "New bundle passphrase", new=True)}
@@ -587,7 +601,7 @@ class IngressHandler(BaseHTTPRequestHandler):
 <p>This removes the dedicated issuer from the next trust bundle. The certificate is still trusted until you apply and keep that trial in Home Assistant.</p>
 <form method="post" action="../revoke">{hidden}
 {ca}<label><span><input type="checkbox" name="confirm" value="yes" required>
-I understand I still need to apply the new trust bundle.</span></label>
+I understand I still need to use Submit changes.</span></label>
 <button type="submit">Prepare revocation</button></form>
 </section>"""
         else:
@@ -607,8 +621,8 @@ I understand I still need to apply the new trust bundle.</span></label>
         if record is None or not (delete or record.get("retained", False)):
             self._respond(404, b"Certificate record not found.\n")
             return
-        if delete and record.get("issuer_ca"):
-            self._respond(409, b"Use Prepare revocation to remove this issuer from trust.\n")
+        if record.get("removal_pending"):
+            self._respond(409, b"This certificate is already pending removal.\n")
             return
         csrf = self.server.csrf_token(user_id)
         shared_fields = f"""
@@ -616,14 +630,18 @@ I understand I still need to apply the new trust bundle.</span></label>
 <input type="hidden" name="serial" value="{serial}">
 {_password('ca_password', 'CA passphrase')}"""
         if delete:
+            dedicated = bool(record.get("issuer_ca"))
+            info = ("Queues revocation. Use Submit changes to apply it. The record and saved copy are removed after you keep the trial."
+                    if dedicated else "Deletes the local record, its saved copy and alerts. A shared-CA certificate is not revoked.")
+            button = "Queue deletion" if dedicated else "Delete certificate record"
             html = _page("Delete inventory record", f"""
 <p>Delete the local record for <strong>{escape(record['label'])}</strong>, serial <code>{serial}</code>?</p>
-<p><strong>Deleting does not revoke the certificate.</strong> Removes this record, its saved copy, and its reminders. Older backups are unchanged.</p>
+<p>{info} Older backups and files already installed on devices are unchanged.</p>
 <form method="post" action="../delete">
 {shared_fields}
 <label><span><input type="checkbox" name="confirm" value="yes" required>
-I understand this deletes only the local record and does not revoke the certificate.</span></label>
-<button type="submit">Delete certificate record</button>
+I confirm this action.</span></label>
+<button type="submit">{button}</button>
 </form><p><a href="../">Cancel and return to inventory</a></p>""")
         else:
             html = _page("Download saved client certificate", f"""
@@ -719,7 +737,7 @@ I understand this deletes only the local record and does not revoke the certific
             if fields["confirm"] != "yes":
                 raise FormError("Confirm preparation of revocation.")
             store.request_revocation(_text(fields["serial"]), _text(fields["ca_password"]))
-            self._trust_page(user_id, "Revocation prepared, not yet enforced. Refresh to stage the new trust bundle.")
+            self._trust_page(user_id, "Revocation queued. Use Submit changes to activate it.")
         elif self.path in {"/link-start", "/link-force", "/link-keep", "/link-revert"}:
             if (setup := self.server.link_setup) is None:
                 raise LinkSetupError("Link setup is unavailable.")
@@ -735,7 +753,7 @@ I understand this deletes only the local record and does not revoke the certific
                     not row.get("issuer_ca") and datetime.fromisoformat(row["expires"]) > now
                     for row in snapshot["devices"]
                 ):
-                    raise LinkSetupError("This screen needs a valid shared-CA certificate. Use Manage certificate trust for dedicated certificates.")
+                    raise LinkSetupError("This screen needs a valid shared-CA certificate. Use Submit changes for dedicated certificates.")
                 setup.start(user_id, store.ca_pem(), force_local_tls=force)
                 self._link_page(user_id, "Trial requested. Core is restarting. Reopen this screen from the local network when Core is ready.")
             else:
@@ -771,7 +789,8 @@ I understand this deletes only the local record and does not revoke the certific
                 serial = _text(fields["serial"])
                 filename = f"client-rotation-{secrets.token_hex(6)}.p12"
                 def produce() -> bytes:
-                    result = store.rotate(serial, ca_password, bundle_password, days=days, retain=retain, dedicated=True)
+                    result = store.rotate(serial, ca_password, bundle_password, days=days, retain=retain,
+                                          dedicated=True, replace_existing=True)
                     self.server.inventory_changed()
                     return result
             self._prepare_download(
@@ -793,10 +812,16 @@ I understand this deletes only the local record and does not revoke the certific
             self._respond(303, b"", location="./")
         elif self.path == "/delete":
             if fields["confirm"] != "yes":
-                raise FormError("Confirm that you want to delete only the local inventory record.")
-            store.delete(_text(fields["serial"]), _text(fields["ca_password"]))
+                raise FormError("Confirm that you want to delete the certificate record.")
+            serial = _text(fields["serial"])
+            old = next((row for row in store.status()["devices"] if row["serial"] == serial), {})
+            store.queue_delete(serial, _text(fields["ca_password"]))
+            self.server.downloads.purge_certificate_handoffs()
             self.server.inventory_changed()
-            self._respond(303, b"", location="./")
+            if old.get("issuer_ca"):
+                self._dashboard(user_id, "Deletion queued. Use Submit changes to apply revocation and remove the record.")
+            else:
+                self._respond(303, b"", location="./")
         elif self.path == "/download-again":
             serial, password = _text(fields["serial"]), _text(fields["ca_password"])
             self._prepare_download(
@@ -808,28 +833,58 @@ I understand this deletes only the local record and does not revoke the certific
         setup = self.server.link_setup
         if setup is None:
             raise LinkSetupError("Core configuration is not available.")
-        if fields["confirm"] != "yes" or fields["legacy"] not in {"keep", "retire"}:
-            raise LinkSetupError("Confirm which trust bundle you want to use.")
-        keep_legacy = fields["legacy"] == "keep"
+        if fields["confirm"] != "yes":
+            raise LinkSetupError("Confirm the action before continuing.")
+        store = self.server.store
+        password = _text(fields["ca_password"])
         try:
-            snapshot = self.server.store.trust_snapshot(_text(fields["ca_password"]))
+            snapshot = store.trust_snapshot(password)
             legacy = snapshot["legacy_ca_pem"].encode("ascii")
             pems = _eligible_issuers(snapshot)
         except (ValueError, KeyError, TypeError) as exc:
             raise LinkSetupError("Could not authenticate the trust inventory. Check the CA passphrase.") from exc
-        if not pems and self.path != "/trust-revert":
-            raise LinkSetupError("Keep at least one valid dedicated certificate before changing trust.")
+        keep_legacy = setup.legacy_trust_status(legacy) == "included"
+        if self.path == "/trust-revert":
+            setup.finish_managed(user_id, legacy, pems, keep=False, keep_legacy=keep_legacy)
+            self._trust_page(user_id, "Revert requested. Core will reload the previous trust bundle.")
+            return
+        if not pems:
+            raise LinkSetupError("Keep at least one valid dedicated certificate before submitting changes.")
+        eligible = set(pems)
+        rows = {row["serial"]: row for row in snapshot["devices"]}
+        removals = []
+        for row in rows.values():
+            if not row.get("removal_pending"):
+                continue
+            pem = row["issuer_ca"].encode("ascii")
+            if pem in eligible:
+                raise LinkSetupError("The removal is still in the desired trust bundle. No changes were saved.")
+            if replacement := row.get("replacement_serial"):
+                replacement_pem = rows.get(replacement, {}).get("issuer_ca", "").encode("ascii")
+                if replacement_pem not in eligible:
+                    raise LinkSetupError("Install a valid replacement certificate before completing rotation.")
+            removals.append(row["serial"])
         if self.path == "/trust-start":
             phrase = fields["phrase"]
             if phrase and phrase != FORCE_PHRASE:
                 raise LinkSetupError("For direct Core HTTPS, type the confirmation phrase exactly.")
-            setup.start_managed(user_id, legacy, pems, keep_legacy=keep_legacy, force_local_tls=bool(phrase))
-            message = "Trial requested. Wait for Core to restart, then reopen this screen on the local network."
+            if setup.confirmed_managed_bundle(legacy, pems, keep_legacy=keep_legacy) is None:
+                setup.start_managed(user_id, legacy, pems, keep_legacy=keep_legacy,
+                                    force_local_tls=bool(phrase), preserve_existing_legacy=True)
+                self._trust_page(user_id, "Trial requested. After Core restarts, test a fresh connection before keeping the change.")
+                return
         else:
-            keep = self.path == "/trust-keep"
-            setup.finish_managed(user_id, legacy, pems, keep=keep, keep_legacy=keep_legacy)
-            message = "Trust bundle kept." if keep else "Revert requested. Core will reload the previous trust bundle."
-        self._trust_page(user_id, message)
+            setup.finish_managed(user_id, legacy, pems, keep=True, keep_legacy=keep_legacy)
+        if removals:
+            if setup.confirmed_managed_bundle(legacy, pems, keep_legacy=keep_legacy) is None:
+                raise LinkSetupError("Core has not confirmed the exact trust bundle. The records were not removed. Refresh to retry.")
+            try:
+                store.finalize_removals(removals, password)
+            except (ValueError, OSError):
+                raise LinkSetupError("Trust was saved, but the record cleanup did not finish. Use Submit changes to retry.") from None
+            self.server.downloads.purge_certificate_handoffs()
+            self.server.inventory_changed()
+        self._trust_page(user_id, "Trust bundle kept. Any confirmed removals have been applied.")
 
     def _issue_bundle(self, label: str, ca_password: str, bundle_password: str, days: int, retain: bool) -> bytes:
         result = self.server.store.issue(label, ca_password, bundle_password, days=days, retain=retain, dedicated=True)
@@ -862,7 +917,7 @@ I understand this deletes only the local record and does not revoke the certific
             actions = f'<p><a href="download/{handle}">{escape(label)}</a></p>'
         setup_hint = (
             '<p>The dedicated certificate is not trusted until you apply its issuer '
-            'under <a href="trust-setup">Manage certificate trust</a>.</p>'
+            'under <a href="trust-setup">Submit changes</a>.</p>'
             if self.path in {"/issue", "/rotate"} else ""
         )
         html = _page("Download ready", f"""
@@ -886,64 +941,51 @@ def _eligible_issuers(snapshot: dict) -> list[bytes]:
     ]
 
 
-def _trust_html(csrf: str, states: dict[bool, str], message: str = "") -> str:
-    hidden = f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">'
-    password = _password("ca_password", "CA passphrase")
+def _trust_html(csrf: str, state: str, message: str = "", *, cleanup: bool = False) -> str:
+    fields = (f'<input type="hidden" name="csrf" value="{escape(csrf, quote=True)}">'
+              + _password("ca_password", "CA passphrase"))
     notice = f'<p class="status" role="alert">{escape(message)}</p>' if message else ""
-    sections = []
-    status_text = {
-        "ready": "Ready to stage this trust bundle.",
-        "update": "The desired trust bundle differs from what is active.",
-        "configured": "The configured trust bundle matches this selection.",
-        "starting": "The trial is starting. Refresh after Core is back.",
-        "trial": "Trial active. Test using fresh local and Link connections before keeping it.",
-        "busy": "Another HTTP trial is pending, or the current trial cannot be safely adopted.",
-        "failed": "The trial failed or rolled back. Check your access before retrying.",
-        "existing": "Core is configured to use a trust file this app does not manage.",
-        "missing": "The public CA file is missing or could not be read.",
-        "invalid": "There is no valid dedicated CA in this selection.",
-        "recovery": "Core is not using stable HTTP settings.",
-        "local_tls": "Core serves HTTPS directly. This also affects local clients.",
-        "legacy_retired": "The shared CA was retired. It will not be added back.",
-        "retired": "The shared CA was retired. It will not be added back.",
-        "force_retry": "The previous local HTTPS trial rolled back. Check the cause before retrying.",
-        "stale": "Trust changed after this trial was prepared. Revert it, or wait for Core to roll it back.",
+    descriptions = {
+        "configured": "No unapplied trust changes.",
+        "starting": "Core is restarting. Reopen this screen when it is ready.",
+        "trial": "Test fresh connections now, including with the replacement if you rotated a certificate.",
+        "busy": "Another Core trial is pending. Wait for it to finish.",
+        "stale": "The inventory changed during the trial. Revert before submitting again.",
+        "existing": "The existing Core trust file is not managed by this app. It was not changed.",
+        "missing": "The existing trust file cannot be verified.",
+        "recovery": "Core is not using its stable HTTP settings.",
+        "invalid": "Keep at least one valid dedicated certificate.",
+        "failed": "The last trial rolled back. Check access before retrying.",
     }
-    for keep_legacy, state in states.items():
-        if state in {"busy", "stale"} and any(v in {"trial", "starting"} for v in states.values()):
-            continue
-        label = "Keep the shared CA during migration" if keep_legacy else "Trust dedicated certificates only"
-        val = "keep" if keep_legacy else "retire"
-        form_common = hidden + f'<input type="hidden" name="legacy" value="{val}">' + password
-        form = ""
-        if state in {"ready", "update", "failed", "local_tls", "force_retry"}:
-            extra = '<input type="hidden" name="phrase" value="">'
-            confirm = "I verified a local admin route and can recover if this trial fails."
-            if state in {"local_tls", "force_retry"}:
-                extra = (f'<label>Type <code>{FORCE_PHRASE}</code> '
-                         '<input name="phrase" required maxlength="26" autocomplete="off"></label>')
-                confirm = "My local browser has a client certificate and I verified a recovery route outside Core HTTPS."
-            form = f"""<form method="post" action="trust-start">{form_common}{extra}
+    description = descriptions.get(state, "")
+    startable = state in {"ready", "update", "failed", "local_tls", "force_retry"} or cleanup
+    form = ""
+    if startable:
+        confirm = "I verified an independent way to recover access."
+        extra = '<input type="hidden" name="phrase" value="">'
+        if state in {"local_tls", "force_retry"}:
+            description = "This will require a client certificate on local Core HTTPS too."
+            extra = (f'<label>Type <code>{FORCE_PHRASE}</code> '
+                     '<input name="phrase" required maxlength="26" autocomplete="off"></label>')
+        if cleanup:
+            description = "Trust is already confirmed. Submit to finish removing the queued records."
+            confirm = "I verified the expected connections and want to finish removing the records."
+        form = f"""<form method="post" action="trust-start">{fields}{extra}
 <label><span><input type="checkbox" name="confirm" value="yes" required> {confirm}</span></label>
-<button type="submit">Stage trust bundle</button></form>"""
-        elif state == "trial":
-            form = f"""<form method="post" action="trust-keep">{form_common}
+<button type="submit">Submit changes</button></form>"""
+    if state == "trial":
+        form = f"""<form method="post" action="trust-keep">{fields}
 <label><span><input type="checkbox" name="confirm" value="yes" required>
-I verified that fresh connections allow the certificates they should and reject clients that should be denied.</span></label>
-<button type="submit">Keep trust bundle</button></form>
-<form method="post" action="trust-revert">{form_common}
+I tested a fresh connection with the expected certificate and verified that clients which should be denied are rejected.</span></label>
+<button type="submit">Keep trust bundle</button></form>"""
+    if state in {"trial", "stale"}:
+        form += f"""<form method="post" action="trust-revert">{fields}
 <label><span><input type="checkbox" name="confirm" value="yes" required> Restore previous trust.</span></label>
 <button type="submit">Revert trial</button></form>"""
-        elif state == "stale" and (keep_legacy or states.get(True) != "stale"):
-            form = f"""<form method="post" action="trust-revert">{form_common}
-<label><span><input type="checkbox" name="confirm" value="yes" required> Restore previous trust.</span></label>
-<button type="submit">Revert trial</button></form>"""
-        description = status_text.get(state, "Refresh to check the configured trust bundle.")
-        sections.append(f"<section><h2>{label}</h2><p>{description}</p>{form}</section>")
-    return _page("Manage certificate trust", f"""{notice}
-<p>Changes use a Core trial and restart. Unconfirmed trials roll back after about five minutes.
-A prepared revocation is not effective until its trust change is active and confirmed.</p>
-{"".join(sections)}
+    return _page("Submit changes", f"""{notice}
+<p>Install new certificates before submitting. Core restarts to test the changes.
+If the result isn't kept, Core rolls back after about five minutes.</p>
+<p>{description}</p>{form}
 <p><a href="trust-setup">Refresh status</a> · <a href="./">Back to certificates</a></p>""")
 
 

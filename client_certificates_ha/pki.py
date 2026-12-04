@@ -4,7 +4,7 @@ An authenticated, encrypted snapshot contains the CA signing key, certificate an
 device inventory. The original CA passphrase unlocks it; no separate backup
 password, escrow, or recovery path exists. By default no device key is retained.
 Opt-in PKCS#12 copies are included in the encrypted snapshot (including exports)
-and still require their original separate bundle passphrase to open. Deleting an
+and still require their original separate bundle passphrase to open. Deleting a
 legacy index entry also removes its retained copy, but does not revoke it or
 remove exports. A dedicated issuer signs exactly one client certificate; its
 signing key is never stored. Its public CA and any revocation request remain in
@@ -181,7 +181,8 @@ def _validate(content):
         for record in content["devices"]:
             fields = {"label", "serial", "expires"}
             if not isinstance(record, dict) or not fields <= record.keys() <= fields | {
-                "retained", "issuer_ca", "revocation_requested"
+                "retained", "issuer_ca", "revocation_requested", "removal_pending",
+                "replacement_serial", "archived"
             }:
                 raise ValueError
             _label(record["label"])
@@ -203,10 +204,31 @@ def _validate(content):
                 "issuer_ca" not in record or type(record["revocation_requested"]) is not bool
             ):
                 raise ValueError
+            for flag in ("archived", "removal_pending"):
+                if flag in record and (
+                    record[flag] is not True or not record.get("revocation_requested")
+                ):
+                    raise ValueError
+            if record.get("archived") and (
+                record.get("removal_pending") or "retained" in record
+            ):
+                raise ValueError
+            if "replacement_serial" in record and (
+                not (record.get("removal_pending") or record.get("archived"))
+                or _serial(record["replacement_serial"]) == serial
+            ):
+                raise ValueError
             if "retained" in record:
                 if record["retained"] is not True:
                     raise ValueError
                 retained.add(serial)
+        by_serial = {row["serial"]: row for row in content["devices"]}
+        for row in by_serial.values():
+            if "replacement_serial" in row:
+                replacement = by_serial.get(row["replacement_serial"])
+                if (not replacement or "issuer_ca" not in replacement or
+                        row.get("removal_pending") and replacement.get("revocation_requested")):
+                    raise ValueError
         bundles = content.get("bundles", {})
         if not (isinstance(bundles, dict) and len(bundles) <= MAX_RETAINED_BUNDLES
                 and bundles.keys() == retained):
@@ -267,14 +289,15 @@ class Store:
             Path(path).unlink(missing_ok=True)
 
     @staticmethod
-    def _status_view(content) -> dict:
+    def _status_view(content, *, include_archived=False) -> dict:
         cert = x509.load_pem_x509_certificate(content["cert"].encode("ascii"))
         fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
         common_names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
         name = common_names[0].value if common_names else cert.subject.rfc4514_string()
         return {"ca": {"name": name, "expires": cert.not_valid_after_utc.isoformat(),
                        "fingerprint": fingerprint},
-                "devices": [{"retained": False, **row} for row in content["devices"]]}
+                "devices": [{"retained": False, **row} for row in content["devices"]
+                            if include_archived or not row.get("archived")]}
 
     def status(self) -> dict:
         """Read inventory display metadata only, without authenticating the index."""
@@ -288,7 +311,7 @@ class Store:
         pw = _password(ca_password)
         with self._lock():
             content, _, _ = self._unlock(pw)
-            return {**self._status_view(content), "legacy_ca_pem": content["cert"]}
+            return {**self._status_view(content, include_archived=True), "legacy_ca_pem": content["cert"]}
 
     def initialize(self, password: str) -> None:
         pw = _password(password)
@@ -316,13 +339,16 @@ class Store:
                            retain=retain, dedicated=dedicated)
 
     def rotate(self, serial: str, ca_password: str, bundle_password: str,
-               *, days: int = 365, retain: bool = False, dedicated: bool = False) -> bytes:
+               *, days: int = 365, retain: bool = False, dedicated: bool = False,
+               replace_existing: bool = False) -> bytes:
         """Issue a fresh key and certificate with the current label of a record."""
         return self._issue(None, ca_password, bundle_password, days, retain=retain,
-                           dedicated=dedicated, source_serial=_serial(serial))
+                           dedicated=dedicated, source_serial=_serial(serial),
+                           replace_existing=replace_existing)
 
     def _issue(self, label: str | None, ca_password: str, bundle_password: str, days: int,
-               *, retain: bool, dedicated: bool, source_serial: str | None = None) -> bytes:
+               *, retain: bool, dedicated: bool, source_serial: str | None = None,
+               replace_existing: bool = False) -> bytes:
         pw, bundle_pw = _password(ca_password), _password(bundle_password)
         if pw == bundle_pw:
             raise ValueError("Use a different passphrase for the device bundle.")
@@ -330,6 +356,8 @@ class Store:
             raise ValueError("Validity must be between 1 and 365 days.")
         if type(retain) is not bool:
             raise ValueError("Invalid retention choice.")
+        if type(replace_existing) is not bool:
+            raise ValueError("Invalid replacement choice.")
         if type(dedicated) is not bool:
             raise ValueError("Invalid dedicated issuer choice.")
         with self._lock():
@@ -338,6 +366,11 @@ class Store:
             content, ca, key = self._unlock(pw)
             if source_serial is not None:
                 source = self._record(content, source_serial)
+                self._check_visible(source)
+                self._check_not_replacement(content, source_serial)
+                if replace_existing:
+                    if "issuer_ca" not in source or source.get("revocation_requested"):
+                        raise ValueError("Rotate and revoke requires an active dedicated certificate.")
                 label = source["label"]
                 dedicated = dedicated or "issuer_ca" in source
             assert label is not None
@@ -391,6 +424,8 @@ class Store:
                     raise ValueError("Bundle exceeds retained storage limit.")
                 content.setdefault("bundles", {})[serial] = base64.b64encode(bundle).decode("ascii")
                 record["retained"] = True
+            if replace_existing:
+                source.update(removal_pending=True, revocation_requested=True, replacement_serial=serial)
             content["devices"].append(record)
             self._write(content, _seal(content, pw))
             return bundle
@@ -402,12 +437,24 @@ class Store:
                 return record
         raise ValueError("No certificate record with that serial.")
 
+    @staticmethod
+    def _check_visible(record):
+        if record.get("removal_pending") or record.get("archived"):
+            raise ValueError("Certificate is pending removal or has already been removed.")
+
+    @staticmethod
+    def _check_not_replacement(content, serial):
+        if any(row.get("removal_pending") and row.get("replacement_serial") == serial
+               for row in content["devices"]):
+            raise ValueError("Submit the pending rotation before changing its replacement.")
+
     def rename(self, serial: str, label: str, ca_password: str) -> None:
         """Change the inventory label without changing signed or retained material."""
         serial, label, pw = _serial(serial), _label(label), _password(ca_password)
         with self._lock():
             content, _, _ = self._unlock(pw)
             record = self._record(content, serial)
+            self._check_visible(record)
             if record["label"] != label:
                 record["label"] = label
                 self._write(content, _seal(content, pw))
@@ -417,6 +464,8 @@ class Store:
         serial, pw = _serial(serial), _password(ca_password)
         with self._lock():
             content, _, _ = self._unlock(pw)
+            record = next((r for r in content["devices"] if r["serial"] == serial), {})
+            self._check_visible(record)
             encoded = content.get("bundles", {}).get(serial)
             if encoded is None:
                 raise ValueError("No retained bundle for that serial.")
@@ -430,29 +479,72 @@ class Store:
             record = self._record(content, serial)
             if "issuer_ca" not in record:
                 raise ValueError("A certificate signed by the shared CA cannot be revoked individually.")
+            self._check_not_replacement(content, serial)
             if not record.get("revocation_requested", False):
                 record["revocation_requested"] = True
                 self._write(content, _seal(content, pw))
 
     def delete(self, serial: str, ca_password: str) -> None:
         """Forget one inventory entry and its saved bundle without revoking the certificate."""
+        self._delete(serial, ca_password, allow_queue=False)
+
+    def queue_delete(self, serial: str, ca_password: str) -> None:
+        """Queue a dedicated issuer for removal, or forget a legacy local record."""
+        self._delete(serial, ca_password, allow_queue=True)
+
+    @staticmethod
+    def _erase_bundle(content, record):
+        if record.pop("retained", False):
+            del content["bundles"][record["serial"]]
+            if not content["bundles"]:
+                del content["bundles"]
+
+    def _delete(self, serial, ca_password, *, allow_queue):
         serial, pw = _serial(serial), _password(ca_password)
         with self._lock():
-            # An expired CA cannot sign again, but remains usable for inventory cleanup.
             content, _, _ = self._unlock(pw)
-            devices = content["devices"]
-            for index, record in enumerate(devices):
-                if record["serial"] == serial:
-                    if "issuer_ca" in record:
-                        raise ValueError("Dedicated certificate records cannot be deleted; use revocation to remove trust.")
-                    del devices[index]
-                    if record.get("retained"):
-                        del content["bundles"][serial]
-                        if not content["bundles"]:
-                            del content["bundles"]
-                    self._write(content, _seal(content, pw))
+            record = self._record(content, serial)
+            if "issuer_ca" in record:
+                if not allow_queue:
+                    raise ValueError("Dedicated certificate records cannot be deleted; use revocation to remove trust.")
+                if record.get("archived") or record.get("removal_pending"):
                     return
-            raise ValueError("No certificate record with that serial.")
+                self._check_not_replacement(content, serial)
+                record.update(removal_pending=True, revocation_requested=True)
+            else:
+                self._erase_bundle(content, record)
+                content["devices"].remove(record)
+            self._write(content, _seal(content, pw))
+
+    def finalize_removals(self, serials, ca_password: str) -> None:
+        """Forget only queued rows the caller verified against the applied Core bundle.
+
+        Keep authenticated issuer tombstones so future submits never re-add them.
+        Never erase an encrypted bundle while its issuer is still awaiting Submit.
+        """
+        if isinstance(serials, (str, bytes)):
+            raise ValueError("Expected a collection of verified certificate serials.")
+        verified = {_serial(s) for s in serials}
+        pw = _password(ca_password)
+        with self._lock():
+            content, _, _ = self._unlock(pw)
+            changed = False
+            for serial in verified:
+                record = self._record(content, serial)
+                if record.get("archived"):
+                    continue
+                if not record.get("removal_pending") or not record.get("revocation_requested"):
+                    raise ValueError("Certificate is not queued for removal.")
+                self._erase_bundle(content, record)
+                record.pop("removal_pending")
+                # The exclusion list only needs proof of the issuer. Do not
+                # retain the user-defined device name or historical rotation link.
+                record.pop("replacement_serial", None)
+                record["label"] = "Removed certificate"
+                record["archived"] = True
+                changed = True
+            if changed:
+                self._write(content, _seal(content, pw))
 
     def export_backup(self) -> bytes:
         with self._lock():

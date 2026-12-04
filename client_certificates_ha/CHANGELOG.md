@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Bring pending changes together under **Submit changes**, with Core's reversible trial.
+- Rotate a dedicated certificate under the same name; remove the old trust, record and saved bundle only after the trial is kept.
+- Delete dedicated records after trust removal; deleting shared-CA records only removes them from the inventory.
+
 ## 0.2.0
 
 - Generate a dedicated CA per new client certificate, with matching expiry.

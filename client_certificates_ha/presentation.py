@@ -63,6 +63,8 @@ a,button,summary,input{touch-action:manipulation}
 .heading-row,.ca-top,.ca-actions,.settings-status{
   display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .65rem}
 .heading-row,.ca-top{justify-content:space-between}
+.submit-changes{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:.35rem 0 .8rem}
+.submit-changes .action{font-size:.95rem;padding-inline:.9rem}
 .ca-top h2{display:flex;align-items:center}
 .ca-top h2 .icon{width:1.25rem;height:1.25rem;color:var(--accent)}
 .pill{display:inline-flex;align-items:center;width:fit-content;
@@ -147,33 +149,44 @@ def _certificate(device: dict, now: datetime, generation: str) -> str:
     serial = escape(raw_serial, quote=True)
     raw_expiry = escape(device["expires"], quote=True)
     date, status, tone = _expiry(device["expires"], now)
-    saved = (
-        f'<a class="action" href="download-again/{serial}">{_icon("download")}Download again</a>'
-        if device.get("retained")
-        else '<span class="action secondary-disabled">No saved bundle</span>'
-    )
     managed = bool(device.get("issuer_ca"))
-    if not managed:
-        remove = f'<a class="action danger" href="delete/{serial}">{_icon("delete")}Delete record</a>'
-        kind = "Shared CA"
-    elif device.get("revocation_requested"):
-        remove = '<span class="action secondary-disabled">Revocation requested</span>'
-        kind = "Dedicated CA · check applied trust"
+    kind = "Dedicated CA" if managed else "Shared CA"
+    pending_removal = bool(device.get("removal_pending"))
+    if pending_removal:
+        status, tone = "Pending removal", "warn"
+        actions = '<p class="caption">Use Submit changes to apply the removal.</p>'
     else:
-        remove = f'<a class="action danger" href="revoke/{serial}">{_icon("delete")}Prepare revocation</a>'
-        kind = "Dedicated CA"
+        saved = (
+            f'<a class="action" href="download-again/{serial}">{_icon("download")}Download again</a>'
+            if device.get("retained")
+            else '<span class="action secondary-disabled">No saved bundle</span>'
+        )
+        revocation_requested = bool(device.get("revocation_requested"))
+        if revocation_requested:
+            kind += " · revocation requested"
+        rotate = (
+            '<span class="action secondary-disabled">Rotation unavailable</span>'
+            if revocation_requested or not managed
+            else f'<a class="action primary" href="rotate/{serial}">{_icon("rotate")}Rotate</a>'
+        )
+        revoke = (
+            f'<a class="action danger" href="revoke/{serial}">Prepare revocation</a>'
+            if managed and not revocation_requested else ""
+        )
+        actions = f"""<div class="cert-actions">
+    {rotate}
+    <a class="action" href="rename/{serial}">{_icon("rename")}Rename</a>
+    {saved}
+    <a class="action danger" href="delete/{serial}">{_icon("delete")}Delete record</a>
+    {revoke}
+  </div>"""
     return f"""
 <li class="cert-card">
 <details class="cert-fold" name="client-certificates">
   <summary><span class="cert-name">{escape(device["label"])}</span><span class="pill {tone}">{status}</span></summary>
   <div class="cert-body">
   <p class="cert-facts">Expires <time datetime="{raw_expiry}" title="{raw_expiry}">{date}</time> (UTC)</p>
-  <div class="cert-actions">
-    <a class="action primary" href="rotate/{serial}">{_icon("rotate")}Rotate</a>
-    <a class="action" href="rename/{serial}">{_icon("rename")}Rename</a>
-    {saved}
-    {remove}
-  </div>
+  {actions}
   <p class="metadata">{generation} · {kind}<br>Serial <code>{serial}</code></p>
   </div>
 </details>
@@ -209,14 +222,10 @@ def _ca_card(ca: dict, now: datetime, hidden: str) -> str:
 <p class="ca-name">{escape(ca.get("name") or "Unnamed CA")}</p>
 <p class="caption">Expires <time datetime="{escape(ca["expires"], quote=True)}">{date}</time> (UTC)</p>
 </div>
-<div class="ca-actions">
-<a class="action" href="trust-setup">Manage certificate trust</a>
-</div>
 <details class="ca-details">
 <summary>CA details &amp; backup</summary>
 <p class="metadata">SHA-256 fingerprint <code>{escape(ca["fingerprint"])}</code></p>
 <div class="ca-actions">
-<a class="action" href="link-setup">Shared CA setup</a>
 <a class="action" href="ca.pem">Download public CA (PEM)</a>
 <form method="post" action="backup">{hidden}<button type="submit">Prepare encrypted CA backup</button></form>
 </div>
@@ -258,7 +267,7 @@ def dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str,
     if not ca:
         return notice + _empty_ca(hidden)
     now = datetime.now(UTC)
-    devices = snapshot["devices"]
+    devices = [device for device in snapshot["devices"] if not device.get("archived")]
     seen = set()
     cards = []
     for device in reversed(devices):
@@ -273,6 +282,10 @@ def dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str,
     daily = "Daily expiry alerts on · from 60 days" if daily_alerts else "Daily expiry alerts off"
     summary = "Expiry summary on" if notifications else "Expiry summary off"
     return f"""{notice}
+<div class="submit-changes">
+<a class="action primary" href="trust-setup">Submit changes</a>
+<p class="caption">Apply certificate changes in a reversible trial.</p>
+</div>
 {_ca_card(ca, now, hidden)}
 <section class="inventory" aria-labelledby="inventory-heading">
 <div class="heading-row"><h2 id="inventory-heading">Client certificates</h2><span class="count">{len(devices)}</span></div>

@@ -9,6 +9,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Thread
+from time import monotonic, sleep
 from unittest.mock import patch
 from urllib.parse import urlencode, urljoin
 
@@ -279,7 +280,7 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(self.http("GET", action, headers=NON_ADMIN)[0], 403)
         code, _, confirmation = self.http("GET", action)
         self.assertEqual(code, 200)
-        self.assertIn(b"does not revoke", confirmation)
+        self.assertIn(b"is not revoked", confirmation)
         self.assertIn(b"Sample tablet &lt;img&gt;", confirmation)
         fields = {"csrf": csrf, "serial": serial, "ca_password": CA_PASSWORD, "confirm": "yes"}
         self.assertEqual(self.form("/delete", {**fields, "csrf": "0" * 64})[0], 403)
@@ -310,8 +311,10 @@ class IngressTest(unittest.TestCase):
         self.assertNotEqual(path, next_path)
         self.assertEqual(self.http("GET", next_path)[2], original)
         self.assertEqual(len(self.store.status()["devices"]), 1)
-        self.assertEqual(self.form("/delete", {**fields, "confirm": "yes"})[0], 400)
-        self.assertEqual(self.http("GET", route)[0], 200)
+        self.assertEqual(self.form("/delete", {**fields, "confirm": "yes"})[0], 200)
+        self.assertEqual(self.http("GET", route)[0], 409)
+        self.assertEqual(self.http("GET", next_path)[0], 404)
+        self.assertTrue(self.store.status()["devices"][0]["removal_pending"])
 
     def test_ingress_audit_records_operations_without_raw_context(self):
         csrf = self.initialize()
@@ -321,6 +324,9 @@ class IngressTest(unittest.TestCase):
             self.assertEqual(self.form("/issue", data, admin=ADMIN_2)[0], 403)
             route = self.download_path(self.form("/issue", data))
             self.assertEqual(self.http("GET", route)[0], 200)
+            deadline = monotonic() + 2
+            while not any("fetch_download" in line for line in captured.output) and monotonic() < deadline:
+                sleep(0.01)
         logs = "\n".join(captured.output)
         for term in ("issue", "denied", "success", "fetch_download"):
             self.assertIn(term, logs)
@@ -342,7 +348,7 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("Critical:", messages[0][1])
 
-    def test_rename_then_rotate_through_ingress_keeps_the_old_bundle(self):
+    def test_rename_then_rotate_keeps_the_old_record_until_confirmed(self):
         csrf = self.initialize()
         first_path = self.download_path(self.issue(csrf, retain=True))
         first_bundle = self.http("GET", first_path)[2]
@@ -361,7 +367,7 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(self.store.status()["devices"][0]["label"], label)
         rotation_page = self.http("GET", "/rotate/" + serial)[2]
         self.assertIn(b"New tablet &lt;tag&gt;", rotation_page)
-        self.assertIn(b"old certificate is not revoked", rotation_page)
+        self.assertIn(b"removed after you keep the change", rotation_page)
         fresh_password = "Synthetic replacement phrase"
         data = {"csrf": csrf, "serial": serial, "ca_password": CA_PASSWORD, "bundle_password": fresh_password,
                 "confirm": fresh_password, "days": 90, "retain": "yes"}
@@ -378,7 +384,10 @@ class IngressTest(unittest.TestCase):
         self.assertEqual(cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value, label)
         cert.verify_directly_issued_by(authorities[0])
         self.assertEqual(len(self.store.status()["devices"]), 2)
-        self.assertEqual(self.store.download(serial, CA_PASSWORD), first_bundle)
+        old = next(r for r in self.store.trust_snapshot(CA_PASSWORD)["devices"] if r["serial"] == serial)
+        self.assertTrue(old["removal_pending"])
+        self.assertTrue(old["retained"])
+        self.assertEqual(old["replacement_serial"], format(cert.serial_number, "X"))
 
     def test_dedicated_revocation_changes_only_explicitly_staged_trust(self):
         csrf = self.initialize()
@@ -390,8 +399,8 @@ class IngressTest(unittest.TestCase):
         cert_a, cert_b = (x509.load_pem_x509_certificate(x["issuer_ca"].encode()) for x in (first, second))
         self.assertNotEqual(cert_a.subject, cert_b.subject)
         self.assertEqual(self.http("GET", "/trust-setup", headers=NON_ADMIN)[0], 403)
-        self.assertIn(b"Stage trust bundle", self.http("GET", "/trust-setup")[2])
-        settings = {"csrf": csrf, "ca_password": CA_PASSWORD, "legacy": "keep", "confirm": "yes"}
+        self.assertIn(b"Submit changes", self.http("GET", "/trust-setup")[2])
+        settings = {"csrf": csrf, "ca_password": CA_PASSWORD, "confirm": "yes"}
         self.assertEqual(self.form("/trust-start", {**settings, "phrase": ""}, admin=ADMIN_2)[0], 403)
         self.assertEqual(self.form("/trust-start", {**settings, "ca_password": "Fake incorrect phrase!", "phrase": ""})[0], 409)
         self.assertEqual(self.form("/trust-start", {**settings, "phrase": ""})[0], 200)
@@ -417,6 +426,60 @@ class IngressTest(unittest.TestCase):
         self.assertIn(b"Keep trust bundle", self.http("GET", "/trust-setup")[2])
         self.assertEqual(self.form("/trust-keep", settings)[0], 200)
         self.assertEqual(core.state["stable"]["ssl_peer_certificate"], str(replacement))
+
+    def test_submit_confirms_rotation_and_delete_without_erasing_pending_data(self):
+        csrf = self.initialize()
+        core = FakeCore()
+        self.server.link_setup = LinkSetup(core, self.tmp, managed_dir=self.tmp / "managed")
+        submit = {"csrf": csrf, "ca_password": CA_PASSWORD, "confirm": "yes"}
+        tickets = [self.download_path(self.issue(csrf, retain=True)) for _ in range(2)]
+        for ticket in tickets:
+            for _ in range(web.DOWNLOAD_READS):
+                self.assertEqual(self.http("GET", ticket)[0], 200)
+        before = self.store.trust_snapshot(CA_PASSWORD)["devices"]
+        first, other = before
+        self.assertEqual(self.form("/trust-start", {**submit, "phrase": ""})[0], 200)
+        core.boot()
+        self.assertEqual(self.form("/trust-keep", submit)[0], 200)
+        original = Path(core.state["stable"]["ssl_peer_certificate"])
+        self.assertNotIn(self.store.ca_pem(), original.read_bytes())
+        fresh_pass = "Synthetic replacement phrase"
+        rotate = {**submit, "serial": first["serial"], "days": 21, "bundle_password": fresh_pass,
+                  "confirm": fresh_pass, "retain": "yes"}
+        result = self.form("/rotate", rotate)
+        self.assertEqual(result[0], 200)
+        replacement = self.store.status()["devices"][-1]
+        self.assertIn(first["issuer_ca"].encode(), original.read_bytes())
+        self.assertEqual(self.form("/trust-start", {**submit, "phrase": ""})[0], 200)
+        next_path = Path(core.state["pending"]["ssl_peer_certificate"])
+        self.assertNotIn(first["issuer_ca"].encode(), next_path.read_bytes())
+        self.assertIn(replacement["issuer_ca"].encode(), next_path.read_bytes())
+        self.assertEqual(self.form("/trust-keep", submit)[0], 409)
+        self.assertEqual(len(self.store.status()["devices"]), 3)
+        core.boot()
+        self.assertEqual(self.form("/trust-revert", submit)[0], 200)
+        core.state["active_config_type"] = "stable"
+        core.state["revert_at"] = None
+        self.assertEqual(len(self.store.status()["devices"]), 3)
+        self.assertEqual(core.state["stable"]["ssl_peer_certificate"], str(original))
+        self.assertEqual(self.form("/trust-start", {**submit, "phrase": ""})[0], 200)
+        core.boot()
+        self.assertEqual(self.form("/trust-keep", submit)[0], 200)
+        self.assertEqual({r["serial"] for r in self.store.status()["devices"]},
+                         {other["serial"], replacement["serial"]})
+        self.assertTrue(next(r for r in self.store.trust_snapshot(CA_PASSWORD)["devices"]
+                             if r["serial"] == first["serial"])["archived"])
+        with self.assertRaises(ValueError):
+            self.store.download(first["serial"], CA_PASSWORD)
+
+        self.assertEqual(self.form("/delete", {**submit, "serial": other["serial"]})[0], 200)
+        self.assertEqual(self.form("/trust-start", {**submit, "phrase": ""})[0], 200)
+        core.boot()
+        self.assertEqual(self.form("/trust-keep", submit)[0], 200)
+        self.assertEqual([r["serial"] for r in self.store.status()["devices"]], [replacement["serial"]])
+        public_bundle = Path(core.state["stable"]["ssl_peer_certificate"]).read_bytes()
+        self.assertIn(replacement["issuer_ca"].encode(), public_bundle)
+        self.assertNotIn(other["issuer_ca"].encode(), public_bundle)
 
     def test_backup_export_and_upload_are_protected(self):
         csrf = self.initialize()
@@ -528,7 +591,8 @@ class ExpiryTest(unittest.TestCase):
 
 class TrustConfirmationCopyTests(unittest.TestCase):
     def test_additive_trial_does_not_claim_a_certificate_was_removed(self):
-        html = web._trust_html("synthetic-csrf", {True: "trial", False: "busy"})
-        self.assertIn("Keep the shared CA during migration", html)
-        self.assertIn("fresh connections allow the certificates they should", html)
+        html = web._trust_html("synthetic-csrf", "trial")
+        self.assertIn("Keep trust bundle", html)
+        self.assertIn("tested a fresh connection", html)
+        self.assertNotIn("migration", html)
         self.assertNotIn("the removed certificate is rejected", html)
