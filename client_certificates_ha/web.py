@@ -26,7 +26,7 @@ from urllib.parse import parse_qs
 
 from .alerts import run_checks
 from .audit import log_action
-from .presentation import PRESENTATION_CSS, dashboard_html
+from .presentation import INSTALL_FIRST_WARNING, PRESENTATION_CSS, dashboard_html
 from .link_setup import CoreHTTP, LinkSetup, LinkSetupError
 from .pki import MAX_BACKUP, Store
 
@@ -961,7 +961,8 @@ def _trust_html(csrf: str, state: str, message: str = "", *, cleanup: bool = Fal
     startable = state in {"ready", "update", "failed", "local_tls", "force_retry"} or cleanup
     form = ""
     if startable:
-        confirm = "I verified an independent way to recover access."
+        confirm = ("I installed a valid client certificate on at least one device I can use as an administrator "
+                   "and verified an independent way to recover access.")
         extra = '<input type="hidden" name="phrase" value="">'
         if state in {"local_tls", "force_retry"}:
             description = "This will require a client certificate on local Core HTTPS too."
@@ -982,8 +983,9 @@ I tested a fresh connection with the expected certificate and verified that clie
         form += f"""<form method="post" action="trust-revert">{fields}
 <label><span><input type="checkbox" name="confirm" value="yes" required> Restore previous trust.</span></label>
 <button type="submit">Revert trial</button></form>"""
-    return _page("Submit changes", f"""{notice}
-<p>Install new certificates before submitting. Core restarts to test the changes.
+    warning = INSTALL_FIRST_WARNING if startable and not cleanup else ""
+    return _page("Submit changes", f"""{notice}{warning}
+<p>Core restarts to test the changes.
 If the result isn't kept, Core rolls back after about five minutes.</p>
 <p>{description}</p>{form}
 <p><a href="trust-setup">Refresh status</a> · <a href="./">Back to certificates</a></p>""")
@@ -1034,7 +1036,8 @@ def _link_html(csrf: str, state: str, message: str = "") -> str:
         "configured": "<p>The app’s CA is configured to be required by Link. This does not show whether your "
                       "Link tunnel or any particular device has authenticated.</p>",
     }
-    return _page("Link certificate setup", f"""{notice}
+    warning = INSTALL_FIRST_WARNING if state in {"ready", "failed", "local_tls", "force_retry"} else ""
+    return _page("Link certificate setup", f"""{notice}{warning}
 <section>
 <p>Enable remote access in Home Assistant Link before testing. Open this screen through a separate
 local admin session before applying changes. The Link restart may disconnect remote clients.</p>

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5
+
+- Require Home Assistant Core 2026.12.2 or newer.
+- Warn before applying certificate trust changes and require confirmation in the main submit form.
+- Document how to remove the app without changing the server HTTPS certificate.
+
 ## 0.2.4
 
 - Hide the redundant Dedicated CA label in certificate cards. Keep the shared-CA exception and revocation status visible.

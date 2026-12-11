@@ -1,8 +1,8 @@
 name: Client Certificates
-version: "0.2.4"
+version: "0.2.5"
 slug: client_certificates_ha
 description: Issue and track device client certificates for Home Assistant Link.
-homeassistant: "2026.12.0"
+homeassistant: "2026.12.2"
 arch:
   - aarch64
   - amd64

@@ -6,6 +6,15 @@ from html import escape
 
 from .pki import issued_at_for_display
 
+INSTALL_FIRST_WARNING = (
+    '<aside class="install-first" aria-label="Lockout warning">'
+    '<strong>Install a client certificate before applying changes</strong>'
+    '<p>Do not apply changes until you have installed a valid, trusted client certificate '
+    'on at least one device you can use to sign in as a Home Assistant administrator. '
+    'Otherwise you may lock yourself out. Keep a separate way to recover access.</p>'
+    '</aside>'
+)
+
 PRESENTATION_CSS = """
 :root{
   color-scheme:light dark;
@@ -65,6 +74,9 @@ a,button,summary,input{touch-action:manipulation}
 .heading-row,.ca-top,.ca-actions,.settings-status{
   display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .65rem}
 .heading-row,.ca-top{justify-content:space-between}
+.install-first{background:var(--warn-soft);color:var(--warn);padding:.85rem 1rem;
+  border:2px solid currentColor;border-radius:.65rem;margin:.75rem 0 1rem}
+.install-first strong{display:block;font-size:1.1rem;margin-bottom:.3rem}
 .submit-changes{margin:.35rem 0 .8rem}
 .submit-changes .action{font-size:.95rem;padding-inline:.9rem}
 .ca-top h2{display:flex;align-items:center}
@@ -291,5 +303,6 @@ def dashboard_html(snapshot: dict, csrf: str, notifications: bool, message: str,
 {_issue_form(hidden, opened=not devices or bool(message))}
 <div class="settings-status"><span>{daily}</span><span>·</span><span>{summary}</span></div>
 <footer class="submit-changes">
+{INSTALL_FIRST_WARNING}
 <a class="action primary" href="trust-setup">Submit changes</a>
 </footer>"""
