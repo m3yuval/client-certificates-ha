@@ -2,7 +2,8 @@
 import unittest
 from urllib.parse import urljoin
 
-from client_certificates_ha.presentation import dashboard_html
+from client_certificates_ha.presentation import INSTALL_FIRST_WARNING, dashboard_html
+from client_certificates_ha.web import _link_html, _trust_html
 
 
 class SubmitLayoutTests(unittest.TestCase):
@@ -23,12 +24,29 @@ class SubmitLayoutTests(unittest.TestCase):
         self.assertEqual(html.count(action), 1)
         for section in ("ca-card", "inventory", "issue-panel", "settings-status"):
             self.assertLess(html.index(f'class="{section}"'), html.index(action))
-        self.assertTrue(html.strip().endswith(f'<footer class="submit-changes">\n<a {action}\n</footer>'))
+        self.assertTrue(html.strip().endswith(f'<footer class="submit-changes">\n{INSTALL_FIRST_WARNING}\n<a {action}\n</footer>'))
         self.assertNotIn("Apply certificate changes in a reversible trial.", html)
         self.assertNotIn('href="link-setup"', html)
         self.assertNotIn("Manage certificate trust", html)
         origin = "https://example.invalid/api/hassio_ingress/token/"
         self.assertEqual(urljoin(origin, "trust-setup"), origin + "trust-setup")
+
+    def test_every_trial_start_shows_install_warning_before_action(self):
+        for render, states, action in (
+            (_trust_html, ("ready", "update", "failed", "local_tls", "force_retry"), "trust-start"),
+            (_link_html, ("ready", "failed", "local_tls", "force_retry"), "link-"),
+        ):
+            for state in states:
+                with self.subTest(render=render.__name__, state=state):
+                    html = render("test-csrf", state)
+                    self.assertLess(html.index(INSTALL_FIRST_WARNING), html.index(f'action="{action}'))
+                    self.assertIn("at least one device", html)
+
+    def test_warning_does_not_get_in_way_of_keeping_or_reverting_trial(self):
+        html = _trust_html("test-csrf", "trial")
+        self.assertNotIn(INSTALL_FIRST_WARNING, html)
+        self.assertIn('action="trust-keep"', html)
+        self.assertIn('action="trust-revert"', html)
 
     def test_only_visible_non_pending_records_offer_delete(self):
         html = self.render(
